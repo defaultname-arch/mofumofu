@@ -114,6 +114,8 @@ public:
 private:
     int used_fd_ = -1;
     size_t total_ = 0;
+    mutable bool overhead_sampled_ = false;
+    mutable size_t graphics_overhead_ = 0;
 };
 #endif
 

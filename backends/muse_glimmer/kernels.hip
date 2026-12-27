@@ -122,6 +122,7 @@ __global__ __launch_bounds__(256) void k_embd_rms_norm_q4k(
     }
     if (!attn0_norm_w) return;
     ss1 = warp_sum32(ss1);
+    __syncthreads(); // ensure every wave has read inv_post from s_warp[0] before reusing s_warp
     if (lane == 0) s_warp[wid] = ss1;
     __syncthreads();
     if (wid == 0) {
@@ -1171,6 +1172,7 @@ __global__ __launch_bounds__(256) void k_post_norm_add_pre_norm_mg(
     if (!next_pre_w) return;
 
     ss1 = warp_sum32(ss1);
+    __syncthreads(); // ensure every wave has read inv_post from s_warp[0] before reusing s_warp
     if (lane == 0) s_warp[wid] = ss1;
     __syncthreads();
     if (wid == 0) {
@@ -1477,15 +1479,16 @@ __global__ __launch_bounds__(256) void k_scale_softcap_argmax_stage1(
     int32_t vocab_offset,
     float logit_scale,
     float softcap,
-    int32_t * __restrict__ blk_id,
-    float * __restrict__ blk_val,
-    int32_t * __restrict__ blk_bad) {
+    ArgmaxScratch * __restrict__ scratch) {
     __shared__ float s_val[8];
     __shared__ int32_t s_id[8];
+    const int m = blockIdx.y;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int stride = gridDim.x * 256;
+    float * row = logits + static_cast<size_t>(m) * n_vocab;
+    ArgmaxScratch & sc = scratch[m];
 
     float best_v = -1e38f;
     int32_t best_i = -1;
@@ -1493,9 +1496,9 @@ __global__ __launch_bounds__(256) void k_scale_softcap_argmax_stage1(
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
 
     for (int i = blockIdx.x * 256 + tid; i < n_vocab; i += stride) {
-        float v = logits[i] * logit_scale;
+        float v = row[i] * logit_scale;
         if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
-        logits[i] = v;
+        row[i] = v;
         if (!(v == v) || fabsf(v) > 1e35f) {
             bad = 1;
         } else if (v > best_v || (v == best_v && (best_i < 0 || (vocab_offset + i) < best_i))) {
@@ -1530,32 +1533,32 @@ __global__ __launch_bounds__(256) void k_scale_softcap_argmax_stage1(
             }
         }
         if (lane == 0) {
-            blk_val[blockIdx.x] = v;
-            blk_id[blockIdx.x] = id;
-            blk_bad[blockIdx.x] = any_bad ? 1 : 0;
+            sc.val[blockIdx.x] = v;
+            sc.id[blockIdx.x] = id;
+            sc.bad[blockIdx.x] = any_bad ? 1 : 0;
         }
     }
 }
 
 __global__ __launch_bounds__(256) void k_argmax_final_packed(
-    const int32_t * __restrict__ blk_id,
-    const float * __restrict__ blk_val,
-    const int32_t * __restrict__ blk_bad,
+    const ArgmaxScratch * __restrict__ scratch,
     int32_t n_blocks,
     rdna4::runtime::SingleTransferDecodeOut * __restrict__ out) {
     __shared__ float s_val[8];
     __shared__ int32_t s_id[8];
+    const int m = blockIdx.y;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
+    const ArgmaxScratch & sc = scratch[m];
 
     float best_v = -1e38f;
     int32_t best_i = -1;
     int32_t bad = 0;
     for (int i = tid; i < n_blocks; i += 256) {
-        const float v = blk_val[i];
-        const int32_t id = blk_id[i];
-        bad |= blk_bad[i];
+        const float v = sc.val[i];
+        const int32_t id = sc.id[i];
+        bad |= sc.bad[i];
         if (v > best_v || (v == best_v && id >= 0 && (best_i < 0 || id < best_i))) {
             best_v = v;
             best_i = id;
@@ -1583,11 +1586,28 @@ __global__ __launch_bounds__(256) void k_argmax_final_packed(
             }
         }
         if (lane == 0) {
-            out->argmax_id = id;
-            out->argmax_val = v;
-            out->nonfinite = any_bad ? 1 : 0;
+            out[m].argmax_id = id;
+            out[m].argmax_val = v;
+            out[m].nonfinite = any_bad ? 1 : 0;
         }
     }
+}
+
+void launch_scale_softcap_argmax_rows(
+    hipStream_t stream,
+    float * logits,
+    int32_t n_vocab,
+    int32_t vocab_offset,
+    float logit_scale,
+    float softcap,
+    ArgmaxScratch * scratch,
+    rdna4::runtime::SingleTransferDecodeOut * out,
+    int32_t M) {
+    if (M <= 0) return;
+    k_scale_softcap_argmax_stage1<<<dim3(ArgmaxScratch::kBlocks, M), dim3(256), 0, stream>>>(
+        logits, n_vocab, vocab_offset, logit_scale, softcap, scratch);
+    k_argmax_final_packed<<<dim3(1, M), dim3(256), 0, stream>>>(
+        scratch, ArgmaxScratch::kBlocks, out);
 }
 
 void launch_scale_softcap_argmax(
@@ -1599,11 +1619,7 @@ void launch_scale_softcap_argmax(
     float softcap,
     ArgmaxScratch * scratch,
     rdna4::runtime::SingleTransferDecodeOut * out) {
-    k_scale_softcap_argmax_stage1<<<dim3(ArgmaxScratch::kBlocks), dim3(256), 0, stream>>>(
-        logits, n_vocab, vocab_offset, logit_scale, softcap,
-        scratch->id, scratch->val, scratch->bad);
-    k_argmax_final_packed<<<dim3(1), dim3(256), 0, stream>>>(
-        scratch->id, scratch->val, scratch->bad, ArgmaxScratch::kBlocks, out);
+    launch_scale_softcap_argmax_rows(stream, logits, n_vocab, vocab_offset, logit_scale, softcap, scratch, out, 1);
 }
 
 // ---- 8. Prefill Q4_K x FP16-X WMMA GEMM variants (mainloop mirrors g4::k_gemm_wmma_q4_K_f16x exactly) ----

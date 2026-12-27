@@ -167,7 +167,6 @@ private:
     bool host_allowed(const HttpRequest&) const;
 };
 
-#ifdef _WIN32
 struct ServerOptions {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;
@@ -193,5 +192,4 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
-#endif
 } // namespace rdna4

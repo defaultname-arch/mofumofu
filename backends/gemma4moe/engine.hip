@@ -352,6 +352,7 @@ private:
     bool graph_overlap_ = false;
     bool verify_graph_ = false;
     bool profile_ = false;
+    bool split_last_ = false;
     int kv_max_pos_ = -1;
     int batch_max_pos_ = -1;
     bool want_logits_ = false;
@@ -411,6 +412,8 @@ void EngineImpl::release() {
 
 void EngineImpl::load() {
     const auto t0 = Clock::now();
+    if (const char* split = std::getenv("MOFU_G4MOE_SPLIT_LAST"))
+        split_last_ = std::strcmp(split, "1") == 0;
     const char* profile = std::getenv("MOFU_G4MOE_PROFILE");
     profile_ = profile && std::strcmp(profile, "1") == 0;
     std::string err;
@@ -1323,7 +1326,10 @@ void EngineImpl::forward(const std::int32_t* tokens, int n, int pos, float* logi
     const bool want = logits || argmax;
     bool graph = false;
     for (int off = 0; off < n;) {
-        const int m = int(rdna4::runtime::image_batch(images, std::size_t(pos + off), std::size_t(n - off), opt_.batch));
+        // A prefix-cache hit replays the last row through decode. Use that same
+        // path on the first text prefill without changing earlier batch boundaries.
+        int m = int(rdna4::runtime::image_batch(images, std::size_t(pos + off), std::size_t(n - off), opt_.batch));
+        if (split_last_ && want && images.empty() && m > 1 && off + m == n) --m;
         graph = run_chunk(tokens + off, m, pos + off, want && off + m == n, false, images);
         off += m;
     }

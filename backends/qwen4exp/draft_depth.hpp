@@ -6,6 +6,25 @@
 #include <span>
 
 namespace qx {
+// Only the built-in MTP layer pays a separate forward pass per proposal.
+// Limit it to one until first-token hits consistently pay for longer drafts.
+// The underlying estimator can still skip a round or choose a shorter depth.
+class MtpRamp {
+public:
+    int adjust(int proposed, int maximum) const {
+        if (proposed >= 3 && full_ >= 3) return maximum;
+        return score_ >= 4 ? proposed : std::min(1, proposed);
+    }
+    void observe(int drafted, int accepted, bool next_right) {
+        const bool hit = accepted > 0 || next_right;
+        score_ = std::clamp(score_ + (hit ? 1 : -2), 0, 6);
+        // Probe the maximum only after three complete multi-token matches.
+        full_ = drafted >= 3 && accepted == drafted ? std::min(3, full_ + 1) : 0;
+    }
+private:
+    int score_ = 0, full_ = 0;
+};
+
 class DraftDepth {
 public:
     static constexpr int kMost = 5;

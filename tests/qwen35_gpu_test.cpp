@@ -21,6 +21,11 @@
 #include <iostream>
 #include <random>
 
+#ifndef _WIN32
+// POSIX stand-in for the MSVC CRT call; overwrite like _putenv_s.
+static int _putenv_s(const char* name, const char* value) { return setenv(name, value, 1); }
+#endif
+
 namespace rdna4 { std::unique_ptr<ModelBackend> qwen35_backend(const InferenceOptions&, const Qwen35Plan&); }
 
 using namespace rdna4;
@@ -29,6 +34,16 @@ using rdna4::runtime::check;
 using rdna4::runtime::Pinned;
 using rdna4::kernels::QType;
 namespace fs = std::filesystem;
+
+// A model under D:/llm-models; on Linux also where a dual boot mounts drive D, if D:/ has none.
+[[maybe_unused]] static fs::path usual_model(const char* relative) {
+    fs::path path = fs::path("D:/llm-models") / relative;
+#ifndef _WIN32
+    std::error_code ec;
+    if (!fs::exists(path, ec)) path = fs::path("/mnt/d/llm-models") / relative;
+#endif
+    return path;
+}
 
 #define REQUIRE(...) do { if (!(__VA_ARGS__)) throw std::runtime_error( \
     "line " + std::to_string(__LINE__) + ": " #__VA_ARGS__); } while (false)
@@ -738,10 +753,10 @@ int main() try {
     std::cout << "kernels agree with the CPU" << std::endl;
     if (setting("MOFU_QWEN35_TEST_KERNELS", 0)) return 0;
     int models = 0;
-    for (const auto& [variable, usual] : {std::pair{"MOFU_QWEN35_DENSE_GGUF", "D:/llm-models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"},
-                                          std::pair{"MOFU_QWEN35_MOE_GGUF", "D:/llm-models/Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf"}}) {
+    for (const auto& [variable, usual] : {std::pair{"MOFU_QWEN35_DENSE_GGUF", "Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"},
+                                          std::pair{"MOFU_QWEN35_MOE_GGUF", "Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf"}}) {
         const char* named = std::getenv(variable);
-        const fs::path path = named && *named ? named : usual;
+        const fs::path path = named && *named ? fs::path(named) : usual_model(usual);
         std::error_code ec;
         if (!fs::is_regular_file(path, ec)) {
             std::cout << "no file " << path.string() << ", skipped" << std::endl;

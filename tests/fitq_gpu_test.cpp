@@ -111,22 +111,30 @@ void test_case(const char* label, const char* code_name, int N, int K, int rot_i
         std::vector<float> hy(std::size_t(M) * std::size_t(N));
         check(hipMemcpy(hy.data(), d_y.p, hy.size() * sizeof(float), hipMemcpyDeviceToHost), "copy y");
 
-        // Compare rows 0 and M-1 against CPU linear_a8 reference (fast even for large K).
-        double max_abs = 0.0, max_rel = 0.0;
-        for (int m : (M == 1 ? std::vector<int>{0} : std::vector<int>{0, M - 1})) {
+        // Compare sampled rows across all M-waves (0, 1/4, 1/2, 3/4, M-1) against CPU linear_a8 reference.
+        double max_abs = 0.0, max_l2_rel = 0.0;
+        std::vector<int> check_rows;
+        for (int r : {0, M / 4, M / 2, (3 * M) / 4, M - 1}) {
+            if (r >= 0 && r < M && (check_rows.empty() || check_rows.back() != r)) check_rows.push_back(r);
+        }
+        for (int m : check_rows) {
             const auto ref = linear_a8(mat, std::span<const float>(hx.data() + std::size_t(m) * K, std::size_t(K)));
+            double err2 = 0.0, ref2 = 0.0;
             for (int n = 0; n < N; ++n) {
                 const double a = hy[std::size_t(m) * N + n], b = ref[std::size_t(n)];
                 const double d = std::fabs(a - b);
                 max_abs = std::max(max_abs, d);
-                max_rel = std::max(max_rel, d / std::max(1.0, std::fabs(b)));
+                err2 += d * d;
+                ref2 += b * b;
             }
+            const double l2_rel = std::sqrt(err2 / std::max(1.0, ref2));
+            max_l2_rel = std::max(max_l2_rel, l2_rel);
         }
-        // Tolerate 1-ULP quantization flips at tie boundaries from GPU rsqrtf / fast-math.
-        if (!(max_rel < 5e-2)) {
+        // Tolerate 1-ULP quantization tie flips from GPU fast-math rsqrtf/div; L2 relative error catches real mismatches.
+        if (!(max_l2_rel < 2e-3)) {
             throw std::runtime_error(std::string(label) + " M=" + std::to_string(M) +
                                      " mismatch: max_abs=" + std::to_string(max_abs) +
-                                     " max_rel=" + std::to_string(max_rel));
+                                     " max_l2_rel=" + std::to_string(max_l2_rel));
         }
     }
     std::cout << "  PASS " << label << " (" << code_name << " " << N << "x" << K
@@ -159,15 +167,17 @@ int main() try {
     }
     check(hipSetDevice(count > 1 ? 1 : 0), "hipSetDevice");
     std::mt19937 rng(20261227);
-    test_case("t2_drafter_small", "t2", 256, 512, 512, 1, {1, 2, 4, 5, 17, 33, 128, 256}, rng);
+    test_case("t2_drafter_small", "t2", 256, 512, 512, 1, {1, 2, 4, 5, 6, 7, 8, 9, 17, 33, 127, 128, 129, 256}, rng);
     test_case("t2_drafter_fc_33280", "t2", 128, 33280, 512, 1, {1, 8}, rng);
     test_case("t2_drafter_down_9984", "t2", 128, 9984, 256, 1, {1, 8}, rng);
     test_case("t4_muse_q_ro128", "t4", 256, 6656, 512, 128, {1, 2, 4, 5, 17, 64, 128, 256}, rng);
+    test_case("t4_muse_q_ro128_fused", "t4", 4096, 512, 512, 128, {1, 2, 4, 5, 8, 129, 256}, rng);
+    test_case("t4_muse_coop8_wide", "t4", 4688, 512, 512, 1, {192, 193, 256, 257}, rng); // Exercises coop8<4,4,2> + N%64==16 tail!
     test_case("t4_muse_head_ro1", "t4", 272, 6656, 512, 1, {1, 4, 5, 17, 130}, rng); // 272 = 17*16 (not multiple of 128!)
     test_case("t4_muse_down_19968", "t4", 256, 19968, 512, 128, {1, 8}, rng);
-    test_case("t5_muse_o_ri4096", "t5", 256, 4096, 4096, 128, {1, 4, 17}, rng);
-    test_case("t6_packed", "t6", 256, 512, 256, 128, {1, 5}, rng);
-    test_case("plain8_unrotated", "plain8", 256, 6656, 1, 1, {1, 2, 4, 5, 17}, rng);
+    test_case("t5_muse_o_ri4096", "t5", 256, 4096, 4096, 128, {1, 4, 17, 128, 256}, rng);
+    test_case("t6_packed", "t6", 256, 512, 256, 128, {1, 5, 128, 256}, rng);
+    test_case("plain8_unrotated", "plain8", 256, 6656, 1, 1, {1, 2, 4, 5, 8, 9, 17}, rng);
     test_interleave();
     std::cout << "fitq_gpu_test: all passed\n";
     return 0;

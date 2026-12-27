@@ -9,9 +9,36 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+using ArgChar = wchar_t;
+using ArgView = std::wstring_view;
+#define ARG(s) L##s
+#else
+using ArgChar = char;
+using ArgView = std::string_view;
+#define ARG(s) s
+#endif
 
 using namespace rdna4;
 namespace fs=std::filesystem;
+
+static fs::path default_profile_dir() {
+#ifdef _WIN32
+    wchar_t base[32768]{};
+    size_t length{};
+    auto error=_wgetenv_s(&length,base,32768,L"LOCALAPPDATA");
+    if(error || !length) return {};
+    return fs::path(base)/"mofu"/"profiles";
+#else
+    if(const auto* xdg=std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
+        return fs::path(xdg)/"mofu"/"profiles";
+    if(const auto* home=std::getenv("HOME"); home && *home)
+        return fs::path(home)/".cache"/"mofu"/"profiles";
+    return {};
+#endif
+}
 
 static void check(hipError_t e) {
     if(e!=hipSuccess) throw std::runtime_error(hipGetErrorString(e));
@@ -35,7 +62,11 @@ static void model_probe(const fs::path& model) {
     }
     throw std::runtime_error("no eligible Q4_K or Q8_0 layer tensor");
 }
+#ifdef _WIN32
 int wmain(int argc,wchar_t** argv) try {
+#else
+int main(int argc,char** argv) try {
+#endif
     auto start=std::chrono::steady_clock::now();
     const auto usage=[] {
         std::cout<<"mofu-calibrate (--device VISIBLE_INDEX | --all-devices)"
@@ -43,44 +74,41 @@ int wmain(int argc,wchar_t** argv) try {
                     "mofu-calibrate --quick  (all visible RDNA4 GPUs)\n"
                     "mofu-calibrate --all-devices --record-split FIRST.gguf R  (after verifying TP2 in a model run)\n";
     };
-    if(argc==2 && std::wstring_view(argv[1])==L"--help") { usage(); return 0; }
+    if(argc==2 && ArgView(argv[1])==ARG("--help")) { usage(); return 0; }
     if(argc<2) { usage(); return 2; }
     bool all=false,force=false,quick=false,quiet=false;
     int device=-1;
     fs::path dir,model,split_model;
     double split_ratio{};
     for(int i=1;i<argc;++i) {
-        std::wstring_view flag=argv[i];
-        if(flag==L"--recalibrate") force=true;
-        else if(flag==L"--quick") quick=true;
-        else if(flag==L"--quiet") quiet=true;
-        else if(flag==L"--all-devices" && !all && device<0) all=true;
-        else if(flag==L"--device" && !all && device<0 && i+1<argc) {
+        ArgView flag=argv[i];
+        if(flag==ARG("--recalibrate")) force=true;
+        else if(flag==ARG("--quick")) quick=true;
+        else if(flag==ARG("--quiet")) quiet=true;
+        else if(flag==ARG("--all-devices") && !all && device<0) all=true;
+        else if(flag==ARG("--device") && !all && device<0 && i+1<argc) {
             const auto arg=fs::path(argv[++i]).string();
             const auto [ptr,ec]=std::from_chars(arg.data(),arg.data()+arg.size(),device);
             if(ec!=std::errc{} || ptr!=arg.data()+arg.size() || device<0)
                 throw std::invalid_argument("--device expects a nonnegative visible HIP ordinal");
         }
-        else if(flag==L"--record-split" && i+2<argc) {
+        else if(flag==ARG("--record-split") && i+2<argc) {
             split_model=argv[++i];
             const auto ratio=fs::path(argv[++i]).string();
             const auto [end,ec]=std::from_chars(ratio.data(),ratio.data()+ratio.size(),split_ratio);
             if(ec!=std::errc{} || end!=ratio.data()+ratio.size() || !valid_split_ratio(split_ratio))
                 throw std::invalid_argument("--record-split expects a ratio in [0.20, 0.50]");
         }
-        else if(flag==L"--cache-dir" && i+1<argc) dir=argv[++i];
-        else if(flag==L"--model" && i+1<argc) model=argv[++i];
+        else if(flag==ARG("--cache-dir") && i+1<argc) dir=argv[++i];
+        else if(flag==ARG("--model") && i+1<argc) model=argv[++i];
         else throw std::invalid_argument("invalid arguments");
     }
     if(quick && device<0) all=true;
     if(!all && device<0) { usage(); return 2; }
     if(quick && !model.empty()) throw std::invalid_argument("--quick does not combine with --model");
     if(dir.empty()) {
-        wchar_t base[32768]{};
-        size_t length{};
-        auto error=_wgetenv_s(&length,base,32768,L"LOCALAPPDATA");
-        if(error || !length) throw std::runtime_error("specify --cache-dir");
-        dir=fs::path(base)/"mofu"/"profiles";
+        dir=default_profile_dir();
+        if(dir.empty()) throw std::runtime_error("specify --cache-dir");
     }
     const auto host=hardware();
     std::vector<const GpuInfo*> selected;

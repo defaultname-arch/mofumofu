@@ -30,6 +30,43 @@ namespace dsv41 {
 
 namespace {
 
+#ifndef _WIN32
+// DSV41_KEEP_RESIDENT_S (Linux, read once): seconds between passes over the registered expert mapping, 0 = off.
+// Default 20.
+int keep_resident_period_s() {
+    static const int s = [] {
+        const char* env = std::getenv("DSV41_KEEP_RESIDENT_S");
+        if (!env || !*env) return 20;
+        return std::clamp(std::atoi(env), 0, 3600);
+    }();
+    return s;
+}
+
+// Reads one byte of every 4 KiB page, so that the kernel's LRU sees the pages as used.
+void touch_ranges(const std::vector<std::pair<const uint8_t*, size_t>>& ranges, unsigned threads) {
+    size_t total = 0;
+    for (const auto& r : ranges) total += r.second;
+    const size_t pages = total / 4096;
+    if (!pages) return;
+    threads = std::max(1u, std::min<unsigned>(threads, unsigned(pages / 4096 + 1)));
+    auto run = [&](unsigned t) {
+        size_t page = pages * t / threads, base = 0;
+        const size_t end = pages * (t + 1) / threads;
+        for (const auto& [p, n] : ranges) {
+            const size_t count = n / 4096;
+            for (; page < end && page < base + count; ++page)
+                (void)*reinterpret_cast<const volatile uint8_t*>(p + (page - base) * 4096);
+            base += count;
+            if (page >= end) break;
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(run, t);
+    run(0);
+    for (auto& th : pool) th.join();
+}
+#endif
+
 constexpr int kRouteTail = 32;  // floats behind x in d_x_/h_stage_x_: idx[16] then w[16]
 constexpr unsigned kCoherentMapped = hipHostMallocMapped | hipHostMallocCoherent;
 
@@ -245,6 +282,9 @@ void Dsv41Engine::shutdown() noexcept {
     cpu_exp_slabs_.clear();
     cpu_exp_bytes_ = 0;
     cpu_exp_count_ = 0;
+#endif
+#ifndef _WIN32
+    stop_keep_resident();
 #endif
     for (void* h : pf_host_regs_) (void)hipHostUnregister(h);
     pf_host_regs_.clear();
@@ -944,6 +984,14 @@ bool Dsv41Engine::init_impl(const std::string& model_path, std::string* err) {
             }
         }
         size_t reg_bytes = 0;
+        pf_reg_ranges_.clear();
+        for (const auto& [shard, r] : range) {
+            const auto& file = gguf_.shards()[shard].file;
+            const uint64_t b = r.first & ~uint64_t(4095);
+            const uint64_t e = std::min<uint64_t>((r.second + 4095) & ~uint64_t(4095), file.size());
+            pf_reg_ranges_.emplace_back(file.mapped_data() + b, size_t(e - b));
+        }
+        if (keep_resident_period_s() > 0) touch_ranges(pf_reg_ranges_, 16);
         for (const auto& [shard, r] : range) {
             const auto& file = gguf_.shards()[shard].file;
             auto* base = const_cast<uint8_t*>(file.mapped_data());
@@ -972,6 +1020,7 @@ bool Dsv41Engine::init_impl(const std::string& model_path, std::string* err) {
         if (reg_bytes) {
             std::fprintf(stderr, "[Engine] registered %.1f GiB of expert mapping for DMA in %.1f s\n",
                          static_cast<double>(reg_bytes) / kGiB, now_sec() - t_reg);
+            start_keep_resident();
             // Large prefill streams from the registered mapping without the pinned ring.
             for (int i = 0; i < stage_count_; ++i) {
                 if (opts_.stream_direct && stages_[i]->streamer_) stages_[i]->streamer_->set_direct(true);
@@ -6343,5 +6392,36 @@ bool Dsv41Engine::GpuStage::run_stage(int32_t token_id, float* out_logits_host, 
 #endif
     return run_stage_impl<false>(token_id, out_logits_host, out_argmax, output, prof, stats, err);
 }
+
+#ifndef _WIN32
+// hipHostRegister on Linux neither locks nor references the file pages; the GPU's reads leave no trace in the
+// kernel's LRU. After another large model has run, its cache looks newer, and reclaim takes the registered experts:
+// each lost page makes KFD evict the queues and fault the range in again, and a 20-token prompt took 13 minutes
+// (kswapd stealing ~60 MB/s, the GPU starved). One byte per page now and then keeps them among the newest pages.
+void Dsv41Engine::start_keep_resident() {
+    const int period = keep_resident_period_s();
+    if (period <= 0 || pf_reg_ranges_.empty() || resident_thread_.joinable()) return;
+    resident_stop_ = false;
+    touch_ranges(pf_reg_ranges_, 16);
+    resident_thread_ = std::thread([this, period] {
+        std::unique_lock lock(resident_mu_);
+        while (!resident_cv_.wait_for(lock, std::chrono::seconds(period), [this] { return resident_stop_.load(); })) {
+            lock.unlock();
+            touch_ranges(pf_reg_ranges_, 1);
+            lock.lock();
+        }
+    });
+}
+
+void Dsv41Engine::stop_keep_resident() {
+    if (!resident_thread_.joinable()) return;
+    {
+        std::lock_guard lock(resident_mu_);
+        resident_stop_ = true;
+    }
+    resident_cv_.notify_all();
+    resident_thread_.join();
+}
+#endif
 
 } // namespace dsv41

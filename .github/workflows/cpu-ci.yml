@@ -1,4 +1,4 @@
-name: Windows CPU CI
+name: CPU CI (Windows + Linux)
 
 on:
   push:
@@ -48,4 +48,20 @@ jobs:
           call "%vs_install%\Common7\Tools\VsDevCmd.bat" -arch=x64 && ^
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ^
           cmake --build build --parallel 4 && ^
+          ctest --test-dir build --output-on-failure
+
+  linux-cpu-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure, build and test CPU targets
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
           ctest --test-dir build --output-on-failure

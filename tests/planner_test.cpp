@@ -262,8 +262,15 @@ int main() try {
         return std::get<Qwen4ExpPlan>(p.backend);
     };
     const auto tight = qwen(small);
+#ifdef _WIN32
+    // Without a WDDM figure, Windows lets the GPU map half of the RAM: the rest of the experts go to ordinary RAM.
     REQUIRE(p.runnable && tight.gpu == 0 && tight.prefill_chunk == 4096 && tight.host_pinned_bytes <= 15 * GiB);
     REQUIRE(tight.host_pinned_bytes < tight.host_arena_bytes && p.budget.host_weights <= small.available_ram - p.budget.host_reserve);
+#else
+    // Linux pins up to 15/16 of the RAM, so the free RAM less the reserve is the limit and nothing is left for ordinary RAM.
+    REQUIRE(p.runnable && tight.gpu == 0 && tight.prefill_chunk == 4096 && tight.host_pinned_bytes > 15 * GiB);
+    REQUIRE(tight.host_pinned_bytes == tight.host_arena_bytes && p.budget.host_weights <= small.available_ram - p.budget.host_reserve);
+#endif
     u.gpu_limit = 6 * GiB;
     REQUIRE(qwen(small).expert_cache_bytes < tight.expert_cache_bytes);
     u.gpu_limit.reset();
@@ -275,12 +282,17 @@ int main() try {
     REQUIRE(resident.host_pinned_bytes == 45 * GiB && resident.host_arena_bytes == 45 * GiB && resident.expert_cache_bytes >= 9 * GiB);
     u.host_limit = 64 * GiB;
     const auto partial = qwen(large);
+#ifdef _WIN32
     REQUIRE(partial.host_pinned_bytes < resident.host_pinned_bytes && partial.host_arena_bytes > partial.host_pinned_bytes);
     REQUIRE(partial.host_arena_bytes + partial.expert_cache_bytes >= 45 * GiB);
     // Windows allows more than half of the RAM: then the pinned memory takes it.
     large.gpus[0].wddm_shared_known = true;
     large.gpus[0].wddm_shared_budget = 152 * GiB;
     REQUIRE(qwen(large).host_pinned_bytes >= partial.host_pinned_bytes + 10 * GiB);
+#else
+    // Linux maps 15/16 of the RAM: 64 GB pin all 45 GiB of experts.
+    REQUIRE(partial.host_pinned_bytes == resident.host_pinned_bytes && partial.host_arena_bytes == partial.host_pinned_bytes);
+#endif
     u.host_limit.reset();
     u.max_batch = 0;
     std::cout << "9060 XT / 32 GB / AVX2: QFN experts spread over VRAM, pinned and ordinary RAM\n";

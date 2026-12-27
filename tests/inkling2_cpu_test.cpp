@@ -21,6 +21,16 @@ using namespace rdna4;
 using namespace rdna4::inkling2;
 namespace fs = std::filesystem;
 
+// A model under D:/llm-models; on Linux also where a dual boot mounts drive D, if D:/ has none.
+[[maybe_unused]] static fs::path usual_model(const char* relative) {
+    fs::path path = fs::path("D:/llm-models") / relative;
+#ifndef _WIN32
+    std::error_code ec;
+    if (!fs::exists(path, ec)) path = fs::path("/mnt/d/llm-models") / relative;
+#endif
+    return path;
+}
+
 #define REQUIRE(...) do { if (!(__VA_ARGS__)) throw std::runtime_error( \
     "line " + std::to_string(__LINE__) + ": " #__VA_ARGS__); } while (false)
 
@@ -583,7 +593,7 @@ void manifest_tests() {
 // Header, tokenizer and a few rows of the released file, where it is installed.
 bool real_file_tests() {
     const char* named = std::getenv("MOFU_INKLING_GGUF");
-    const fs::path path = named && *named ? named : "D:/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+    const fs::path path = named && *named ? fs::path(named) : usual_model("Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf");
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) return false;
     const auto w = inspect(path);

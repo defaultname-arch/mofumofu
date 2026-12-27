@@ -48,4 +48,21 @@ public:
         }
     }
 };
+
+// FITQ pays for generating the entire proposal block, even when the confidence
+// cutoff leaves only one row. Probe eight rows only after sustained full hits.
+class FitqBlockPolicy {
+    unsigned streak_ = 0;
+    bool wide_ = false;
+public:
+    int width() const { return wide_ ? 8 : 4; }
+    void observe(unsigned accepted) {
+        if (wide_ ? accepted < 4 : accepted == 3) {
+            if (++streak_ >= (wide_ ? 2u : 3u)) {
+                wide_ = !wide_;
+                streak_ = 0;
+            }
+        } else streak_ = 0;
+    }
+};
 } // namespace rdna4::detail

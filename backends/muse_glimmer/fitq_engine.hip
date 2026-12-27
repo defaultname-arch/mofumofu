@@ -618,6 +618,7 @@ public:
         if (stream_) {
             (void)hipSetDevice(model_->device);
             (void)hipStreamSynchronize(stream_);
+            verify_graphs_.reset();
             decode_graphs_.reset();
             if (dfl_) dfl_->release_graphs();
             done_.reset();
@@ -636,6 +637,7 @@ public:
         draft_ms_ = verify_ms_ = 0.0;
         if (dfl_) dfl_->ring.reset();
         window_policy_ = {};
+        block_policy_ = {};
         ledger_.finish_reset();
     }
 
@@ -650,6 +652,7 @@ public:
         if (dfl_ && !dfl_->ring.rewind(static_cast<std::int64_t>(max_keep))) return 0;
         pos_ = static_cast<uint32_t>(max_keep);
         ledger_.truncate(max_keep);
+        block_policy_ = {};
         draft_ms_ = verify_ms_ = 0.0;
         return max_keep;
     }
@@ -1007,78 +1010,101 @@ private:
         hip_check(hipEventRecord(upload_done_, stream_), "record verify upload done");
         upload_pending_ = true;
 
-        k_bf16_embd_rmsnorm<<<dim3(M), dim3(256), 0, stream_>>>(
-            embd_dev_, model_->layers[0].attn_norm, x_, norm_, H, cfg.rms_eps);
-        if (prof_) prof_->mark(stream_, FitqProfile::kEmbed);
+        auto emit_verify = [&] {
+            k_bf16_embd_rmsnorm<<<dim3(M), dim3(256), 0, stream_>>>(
+                embd_dev_, model_->layers[0].attn_norm, x_, norm_, H, cfg.rms_eps);
+            if (prof_) prof_->mark(stream_, FitqProfile::kEmbed);
 
-        auto* tmp_q8 = reinterpret_cast<g4::block_q8_1*>(attn_tmp_);
-        for (int32_t il = 0; il < cfg.n_layers; ++il) {
-            const auto& lw = model_->layers[il];
-            const bool is_swa = cfg.is_swa[il] != 0;
+            auto* tmp_q8 = reinterpret_cast<g4::block_q8_1*>(attn_tmp_);
+            for (int32_t il = 0; il < cfg.n_layers; ++il) {
+                const auto& lw = model_->layers[il];
+                const bool is_swa = cfg.is_swa[il] != 0;
 
-            const auto act_qkv = rdna4::fitq::gpu::prepare(
-                stream_, norm_, M, H, lw.wq.rot_in, lw.wq.in_signs, act_slab_.data(), kFitqActivationSlab);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
-            if (prof_) prof_->mark(stream_, FitqProfile::kQkv);
+                const auto act_qkv = rdna4::fitq::gpu::prepare(
+                    stream_, norm_, M, H, lw.wq.rot_in, lw.wq.in_signs, act_slab_.data(), kFitqActivationSlab);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
+                if (prof_) prof_->mark(stream_, FitqProfile::kQkv);
 
-            rdna4::fitq::gpu::interleave_heads_128(stream_, q_, M, cfg.n_head);
-            rdna4::fitq::gpu::interleave_heads_128(stream_, k_, M, cfg.n_head_kv);
+                rdna4::fitq::gpu::interleave_heads_128(stream_, q_, M, cfg.n_head);
+                rdna4::fitq::gpu::interleave_heads_128(stream_, k_, M, cfg.n_head_kv);
 
-            launch_qknorm_rope_kv_store(
-                stream_, q_, k_, v_, model_->q_norm_const, model_->k_norm_const, pos_dev_,
-                k_cache_[il], v_cache_[il], model_->kv_q8,
-                M, cfg.n_head, cfg.n_head_kv, cfg.head_dim, kv_caps_[il],
-                is_swa, cfg.uses_rope(il), cfg.rms_eps, cfg.rope_freq_base);
+                launch_qknorm_rope_kv_store(
+                    stream_, q_, k_, v_, model_->q_norm_const, model_->k_norm_const, pos_dev_,
+                    k_cache_[il], v_cache_[il], model_->kv_q8,
+                    M, cfg.n_head, cfg.n_head_kv, cfg.head_dim, kv_caps_[il],
+                    is_swa, cfg.uses_rope(il), cfg.rms_eps, cfg.rope_freq_base);
 
-            launch_flash_decode_d128_gated_q8_rows(
-                stream_, q_, gate_, k_cache_[il], v_cache_[il], model_->kv_q8, pos_dev_,
-                partial_, partial_row_floats_, tmp_q8, M, is_swa ? swa : glb,
-                0, cfg.n_head, cfg.n_head, cfg.n_head_kv,
-                kv_caps_[il], is_swa ? cfg.swa_window : 0);
-            k_q8_1_to_f32<<<static_cast<unsigned>((std::int64_t(M) * Q + 255) / 256), 256, 0, stream_>>>(
-                tmp_q8, attn_out_, M * Q);
-            if (prof_) prof_->mark(stream_, FitqProfile::kAttn);
+                launch_flash_decode_d128_gated_q8_rows(
+                    stream_, q_, gate_, k_cache_[il], v_cache_[il], model_->kv_q8, pos_dev_,
+                    partial_, partial_row_floats_, tmp_q8, M, is_swa ? swa : glb,
+                    0, cfg.n_head, cfg.n_head, cfg.n_head_kv,
+                    kv_caps_[il], is_swa ? cfg.swa_window : 0);
+                k_q8_1_to_f32<<<static_cast<unsigned>((std::int64_t(M) * Q + 255) / 256), 256, 0, stream_>>>(
+                    tmp_q8, attn_out_, M * Q);
+                if (prof_) prof_->mark(stream_, FitqProfile::kAttn);
 
-            rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
-            if (prof_) prof_->mark(stream_, FitqProfile::kWo);
+                rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
+                if (prof_) prof_->mark(stream_, FitqProfile::kWo);
 
-            k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
-                x_, proj_, lw.attn_post_norm, lw.ffn_norm, norm_, H, cfg.post_norm_eps, cfg.rms_eps);
-            if (prof_) prof_->mark(stream_, FitqProfile::kPostNorm);
+                k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
+                    x_, proj_, lw.attn_post_norm, lw.ffn_norm, norm_, H, cfg.post_norm_eps, cfg.rms_eps);
+                if (prof_) prof_->mark(stream_, FitqProfile::kPostNorm);
 
-            const auto act_ffn = rdna4::fitq::gpu::prepare(
-                stream_, norm_, M, H, lw.ffn_gate.rot_in, lw.ffn_gate.in_signs, act_slab_.data(), kFitqActivationSlab);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
-            rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
-            const std::int64_t ff_elems = std::int64_t(M) * FF;
-            k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
-            if (prof_) prof_->mark(stream_, FitqProfile::kFfnGateUp);
+                const auto act_ffn = rdna4::fitq::gpu::prepare(
+                    stream_, norm_, M, H, lw.ffn_gate.rot_in, lw.ffn_gate.in_signs, act_slab_.data(), kFitqActivationSlab);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
+                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
+                const std::int64_t ff_elems = std::int64_t(M) * FF;
+                k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
+                if (prof_) prof_->mark(stream_, FitqProfile::kFfnGateUp);
 
-            rdna4::fitq::gpu::linear(stream_, lw.ffn_down, ff_gate_, proj_, M, act_slab_.data(), kFitqActivationSlab);
-            if (prof_) prof_->mark(stream_, FitqProfile::kFfnDown);
+                rdna4::fitq::gpu::linear(stream_, lw.ffn_down, ff_gate_, proj_, M, act_slab_.data(), kFitqActivationSlab);
+                if (prof_) prof_->mark(stream_, FitqProfile::kFfnDown);
 
-            const float* next_w = (il + 1 < cfg.n_layers) ? model_->layers[il + 1].attn_norm : model_->output_norm;
-            k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
-                x_, proj_, lw.ffn_post_norm, next_w, norm_, H, cfg.post_norm_eps, cfg.rms_eps);
-            if (prof_) prof_->mark(stream_, FitqProfile::kPostNorm);
+                const float* next_w = (il + 1 < cfg.n_layers) ? model_->layers[il + 1].attn_norm : model_->output_norm;
+                k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
+                    x_, proj_, lw.ffn_post_norm, next_w, norm_, H, cfg.post_norm_eps, cfg.rms_eps);
+                if (prof_) prof_->mark(stream_, FitqProfile::kPostNorm);
 
-            if (tap_m0 >= 0) {
-                dfl_tap(il, x_, tap_m0, M);
-                if (prof_) prof_->mark(stream_, FitqProfile::kTap);
+                if (tap_m0 >= 0) {
+                    dfl_tap(il, x_, tap_m0, M);
+                    if (prof_) prof_->mark(stream_, FitqProfile::kTap);
+                }
+            }
+
+            // LM head for all M rows in ONE weight pass, then per-row scale + softcap + argmax
+            rdna4::fitq::gpu::linear(stream_, model_->head, norm_, logits_, M, act_slab_.data(), kFitqActivationSlab);
+            for (int32_t m = 0; m < M; ++m) {
+                launch_scale_softcap_argmax(
+                    stream_, logits_ + static_cast<size_t>(m) * V, V, 0,
+                    cfg.logit_scale, cfg.final_logit_softcap,
+                    argmax_scratch_, decode_out_dev_ + m);
+            }
+        };
+        // Positions live on device, but RowSplits is passed by value. The split
+        // counts are monotone: run boundary-crossing windows eagerly.
+        hipGraphExec_t exec = nullptr;
+        if (verify_graph_ && use_graph_ && !prof_ && tap_m0 == 0 && M >= 2 && M <= 8 &&
+            swa.n[0] == swa.n[M - 1] && glb.n[0] == glb.n[M - 1]) {
+            rdna4::runtime::GraphKey key{};
+            key.verify_width = static_cast<uint16_t>(M);
+            key.swa_splits = static_cast<uint16_t>(swa.n[0]);
+            key.global_splits = static_cast<uint16_t>(glb.n[0]);
+            exec = verify_graphs_.find(key);
+            if (!exec) {
+                exec = rdna4::runtime::capture_graph(stream_, emit_verify);
+                if (exec) verify_graphs_.insert(key, exec);
+                else {
+                    verify_graph_ = false;
+                    std::fprintf(stderr, "[mofu] muse-fitq: verify graph unavailable, using eager verify\n");
+                }
             }
         }
-
-        // LM head for all M rows in ONE weight pass, then per-row scale + softcap + argmax
-        rdna4::fitq::gpu::linear(stream_, model_->head, norm_, logits_, M, act_slab_.data(), kFitqActivationSlab);
-        for (int32_t m = 0; m < M; ++m) {
-            launch_scale_softcap_argmax(
-                stream_, logits_ + static_cast<size_t>(m) * V, V, 0,
-                cfg.logit_scale, cfg.final_logit_softcap,
-                argmax_scratch_, decode_out_dev_ + m);
-        }
+        if (exec) hip_check(hipGraphLaunch(exec, stream_), "launch verify graph");
+        else emit_verify();
         hip_check(hipMemcpyAsync(decode_out_host_.get(), decode_out_dev_,
                                  static_cast<size_t>(M) * sizeof(rdna4::runtime::SingleTransferDecodeOut),
                                  hipMemcpyDeviceToHost, stream_), "read verify outs");
@@ -1108,6 +1134,10 @@ private:
         auto d = std::make_unique<DflSessionState>();
         try {
             d->opt = dfl::DflashOptions::from_env(c);
+            if (const char* e = std::getenv("MOFU_MUSE_DFLASH_CONF"); !e || !*e) {
+                // FITQ M=1..8 GEMV verifies 2..8 rows in nearly M=1 time, so a 0.25 floor wins across all drafters.
+                d->opt.conf = 0.25;
+            }
         } catch (const std::invalid_argument& e) {
             throw std::runtime_error(std::string("Muse FITQ: ") + e.what());
         }
@@ -1447,7 +1477,8 @@ private:
         auto& d = *dfl_;
         ++d.rounds;
         const bool adaptive = sampler && adaptive_window_ && d.B == 8;
-        const int draft_block = (adaptive && !window_policy_.wide()) ? 4 : d.B;
+        const bool auto_block = auto_block_ && d.B == 8 && model_->dfl->is_fitq;
+        const int draft_block = auto_block ? block_policy_.width() : (adaptive && !window_policy_.wide() ? 4 : d.B);
         const int room = static_cast<int>(context_ - pos_);
         const int nd = std::min({draft_block - 1, d.opt.max_drafts(), static_cast<int>(max_predictions) - 1, room - 1,
                                  static_cast<int>(block.tokens.size()) - 1, static_cast<int>(rows_cap_) - 1});
@@ -1470,6 +1501,7 @@ private:
             row_logits_.resize(static_cast<size_t>(model_->cfg.n_vocab));
         }
         if (rows <= 1) {
+            if (auto_block) block_policy_.observe(0);
             if (adaptive) window_policy_.advance(0);
             ++d.plain_steps;
             ++d.rows_hist[1];
@@ -1510,6 +1542,7 @@ private:
         ledger_.commit(std::span<const int32_t>(ids.data(), rr.commit_rows()));
         verify_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
         d.ms_verify += verify_ms_;
+        if (auto_block) block_policy_.observe(rr.accepted);
         ++d.spec_rounds;
         d.drafted += static_cast<uint64_t>(rows - 1);
         d.accepted += rr.accepted;
@@ -1540,8 +1573,13 @@ private:
     StreamDone done_;
     bool use_graph_ = env_flag("MOFU_MUSE_GRAPH", true);
     bool graph_failed_ = false;
+    bool verify_graph_ = env_flag("MOFU_MUSE_VERIFY_GRAPH", false);
+    rdna4::runtime::HipGraphCache<8> verify_graphs_;
     rdna4::runtime::HipGraphCache<8> decode_graphs_;
     bool adaptive_window_ = false;
+    const bool auto_block_ = env_flag("MOFU_MUSE_FITQ_AUTO", false) && !adaptive_window_ &&
+                             !std::getenv("MOFU_MUSE_DFLASH_CONF") && !std::getenv("MOFU_MUSE_DFLASH_BLOCK");
+    rdna4::detail::FitqBlockPolicy block_policy_;
     rdna4::detail::DraftWindow window_policy_;
     double draft_ms_ = 0.0, verify_ms_ = 0.0;
     std::vector<float> row_logits_;

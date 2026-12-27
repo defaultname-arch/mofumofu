@@ -7,7 +7,12 @@ set_source_files_properties(${gpu_g} ${gpu_d} PROPERTIES LANGUAGE CXX
 set_property(SOURCE ${gpu_g} APPEND PROPERTY COMPILE_OPTIONS -ffast-math)
 add_library(gemma_backend STATIC ${gpu_g} ${g}/c_api.cpp ${g}/gguf.cpp)
 target_include_directories(gemma_backend PUBLIC include)
-add_library(deepseek_backend STATIC ${gpu_d} ${d}/platform_win32.cpp
+if(WIN32)
+  set(d_platform ${d}/platform_win32.cpp)
+else()
+  set(d_platform ${d}/platform_posix.cpp)
+endif()
+add_library(deepseek_backend STATIC ${gpu_d} ${d_platform}
   ${d}/expert_tiers.cpp ${d}/drafter.cpp ${d}/gguf.cpp ${d}/model_config.cpp
   ${d}/multi_gpu.cpp ${d}/quant_types.cpp ${d}/cpu_experts_avx512.cpp
   ${d}/cpu_experts_avx2.cpp ${d}/cpu_experts_avxvnni.cpp ${d}/cpu_experts_scalar_q8k.cpp
@@ -23,7 +28,9 @@ set_source_files_properties(${d}/cpu_experts_avx2.cpp PROPERTIES
   COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mbmi2")
 set_source_files_properties(${d}/cpu_experts_avxvnni.cpp PROPERTIES
   COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mbmi2;-mavxvnni")
-target_link_libraries(deepseek_backend PRIVATE dxgi advapi32)
+if(WIN32)
+  target_link_libraries(deepseek_backend PRIVATE dxgi advapi32)
+endif()
 foreach(target gemma_backend deepseek_backend)
   target_compile_features(${target} PUBLIC cxx_std_20)
   target_link_libraries(${target} PUBLIC hip::host)
@@ -67,4 +74,6 @@ target_compile_definitions(mofu PRIVATE MOFU_QWEN35_HIP)
 add_executable(cpu_experts_isa_test tests/cpu_experts_isa_test.cpp)
 target_link_libraries(cpu_experts_isa_test PRIVATE deepseek_backend)
 add_test(NAME cpu_experts_isa COMMAND cpu_experts_isa_test)
-set_tests_properties(cpu_experts_isa PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${RDNA4_ROCM_ROOT}/bin")
+if(mofu_rocm_env)
+  set_tests_properties(cpu_experts_isa PROPERTIES ENVIRONMENT_MODIFICATION "${mofu_rocm_env}")
+endif()

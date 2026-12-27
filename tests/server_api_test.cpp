@@ -7,17 +7,22 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
-#ifdef _WIN32
-#include <future>
-#endif
 
 using namespace rdna4;
 using Id = std::int32_t;
@@ -861,32 +866,50 @@ void structured_api_tests(const Tokenizer& tokenizer) {
         }
 }
 
-#ifdef _WIN32
 class Client {
 public:
+#ifdef _WIN32
+    using Handle = SOCKET;
+    static constexpr Handle invalid_handle = INVALID_SOCKET;
+    static int close_handle(Handle h) { return closesocket(h); }
+#else
+    using Handle = int;
+    static constexpr Handle invalid_handle = -1;
+    static int close_handle(Handle h) { return ::close(h); }
+#endif
     explicit Client(std::uint16_t port) {
-        REQUIRE(socket_ != INVALID_SOCKET);
+        REQUIRE(socket_ != invalid_handle);
         try {
             sockaddr_in address{};
             address.sin_family = AF_INET;
             address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             address.sin_port = htons(port);
             REQUIRE(connect(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+#ifdef _WIN32
             const DWORD timeout = 5000;
             REQUIRE(setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO,
                                reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0);
+#else
+            const timeval timeout{5, 0};
+            REQUIRE(setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+#endif
         } catch (...) {
-            closesocket(socket_);
+            close_handle(socket_);
             throw;
         }
     }
-    ~Client() { if (socket_ != INVALID_SOCKET) closesocket(socket_); }
+    ~Client() { if (socket_ != invalid_handle) close_handle(socket_); }
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
     void write(std::string_view data) const {
         while (!data.empty()) {
+#ifdef _WIN32
             const auto count = send(socket_, data.data(), static_cast<int>(data.size()), 0);
+#else
+            const auto count = ::send(socket_, data.data(), data.size(), MSG_NOSIGNAL);
+            if (count < 0 && errno == EINTR) continue;
+#endif
             REQUIRE(count > 0);
             data.remove_prefix(static_cast<std::size_t>(count));
         }
@@ -897,21 +920,24 @@ public:
         char buffer[1024];
         for (;;) {
             const auto count = recv(socket_, buffer, sizeof(buffer), 0);
+#ifndef _WIN32
+            if (count < 0 && errno == EINTR) continue;
+#endif
             REQUIRE(count >= 0);
             if (!count) return out;
             out.append(buffer, static_cast<std::size_t>(count));
         }
     }
-    SOCKET socket() const { return socket_; }
+    Handle socket() const { return socket_; }
 
     void disconnect() {
         const linger reset{1, 0};
         REQUIRE(setsockopt(socket_, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset)) == 0);
-        REQUIRE(closesocket(std::exchange(socket_, INVALID_SOCKET)) == 0);
+        REQUIRE(close_handle(std::exchange(socket_, invalid_handle)) == 0);
     }
 
 private:
-    SOCKET socket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Handle socket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 };
 
 std::string http_request(std::string_view method, std::string_view path, std::string_view body = {},
@@ -1231,7 +1257,12 @@ void queue_tests(const Tokenizer& tokenizer) {
     FD_SET(next.socket(), &readable);
     FD_SET(extra.socket(), &readable);
     timeval timeout{3, 0};
-    REQUIRE(select(0, &readable, nullptr, nullptr, &timeout) == 1);
+#ifdef _WIN32
+    const int nfds = 0;
+#else
+    const int nfds = std::max(next.socket(), extra.socket()) + 1;
+#endif
+    REQUIRE(select(nfds, &readable, nullptr, nullptr, &timeout) == 1);
     const bool next_rejected = FD_ISSET(next.socket(), &readable) != 0;
     REQUIRE(!http_body((next_rejected ? next : extra).read(), 503).empty());
     release.set_value();
@@ -1265,7 +1296,6 @@ void disconnect_tests(const Tokenizer& tokenizer) {
     server.stop();
     REQUIRE(session.prefill_calls == 2 && session.decode_calls < 3999);
 }
-#endif
 } // namespace
 
 int main() try {
@@ -1282,14 +1312,12 @@ int main() try {
     origin_tests(tokenizer);
     compatibility_tests(tokenizer);
     structured_api_tests(tokenizer);
-#ifdef _WIN32
     keyless_server_tests(tokenizer);
     loopback_tests(tokenizer);
     structured_loopback_tests(tokenizer);
     status_server_tests(tokenizer);
     queue_tests(tokenizer);
     disconnect_tests(tokenizer);
-#endif
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

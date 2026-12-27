@@ -194,16 +194,18 @@ __device__ __forceinline__ float fit_result(int dot, float2 meta, ScaleInfo s, i
     return (float(dot) - meta.y * s.centre) * (meta.x * s.unit * fp16_to_f32(s.scales[n]));
 }
 
-template<int B, int M>
-__global__ __launch_bounds__(256) void k_fit_mv(const unsigned* __restrict__ p, const Fit4* __restrict__ x,
-                                                const float2* __restrict__ meta, float* __restrict__ y,
-                                                ScaleInfo s, int K, int N) {
+constexpr int mv_ksplit(int m) { return m <= 4 ? 32 : 16; }
+
+template<int B, int M, int KSplit = mv_ksplit(M)>
+__global__ __launch_bounds__(KSplit * 16) void k_fit_mv(const unsigned* __restrict__ p, const Fit4* __restrict__ x,
+                                                        const float2* __restrict__ meta, float* __restrict__ y,
+                                                        ScaleInfo s, int K, int N) {
     const int tid = threadIdx.x, row = tid & 15, lane = tid >> 4, n = blockIdx.x * 16 + row;
     const int tiles = K / 16;
     int acc[M] = {};
-    __shared__ int partial[M][256];
+    __shared__ int partial[M][KSplit * 16];
 #pragma unroll 2
-    for (int k = lane; k < tiles; k += 16) {
+    for (int k = lane; k < tiles; k += KSplit) {
         const Fit4 vals = fit_decode<B>(p + (std::size_t(blockIdx.x) * tiles + k) * (8 * B), row);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -219,12 +221,20 @@ __global__ __launch_bounds__(256) void k_fit_mv(const unsigned* __restrict__ p, 
 #pragma unroll
     for (int m = 0; m < M; ++m) partial[m][tid] = acc[m];
     __syncthreads();
-    if (tid < 16) {
-        for (int m = 0; m < M; ++m) {
+    if constexpr (M == 1) {
+        if (tid < 16) {
             int sum = 0;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) sum += partial[m][j * 16 + tid];
-            y[std::size_t(m) * N + n] = fit_result(sum, meta[m], s, n);
+            for (int j = 0; j < KSplit; ++j) sum += partial[0][j * 16 + tid];
+            y[n] = fit_result(sum, meta[0], s, n);
+        }
+    } else {
+        const int m_red = tid >> 4;
+        if (m_red < M) {
+            int sum = 0;
+#pragma unroll
+            for (int j = 0; j < KSplit; ++j) sum += partial[m_red][j * 16 + row];
+            y[std::size_t(m_red) * N + n] = fit_result(sum, meta[m_red], s, n);
         }
     }
 }
@@ -250,6 +260,7 @@ __global__ __launch_bounds__(128) void k_fit_plain8_mv(const Fit4* __restrict__ 
             }
         }
     }
+#pragma unroll
     for (int m = 0; m < M; ++m) {
         for (int i = 16; i; i /= 2) acc[m] += __shfl_down(acc[m], i, 32);
         if (!t) y[std::size_t(m) * N + n] = fit_result(acc[m], meta[m], s, n);
@@ -375,6 +386,86 @@ __global__ __launch_bounds__(32 * WN) void k_fit_mm(const unsigned* __restrict__
     }
 }
 
+// 4-wave K-cooperative prefill WMMA GEMM ((TM*64) M x 32 N per block, requires K % 128 == 0, B != 8):
+// Each wave decodes 2 of 8 K-tiles into bank-conflict-free SoA LDS buffers (4 KiB total), amortizing
+// barriers to 2 per (16*TM) WMMAs. TM=2 (128x32) doubles CU grid parallelism on narrower N (<= 4608).
+template<int B, int TM>
+__global__ __launch_bounds__(128) void k_fit_mm_coop8(const unsigned* __restrict__ p, const Fit2* __restrict__ x,
+                                                      const float2* __restrict__ meta, float* __restrict__ y,
+                                                      ScaleInfo s, int K, int N, int M) {
+    // Separate lo/hi uint32 arrays eliminate 64-bit LDS 2-way bank conflicts across 32 lanes!
+    __shared__ int sm_w0_lo[8][32], sm_w0_hi[8][32];
+    __shared__ int sm_w1_lo[8][32], sm_w1_hi[8][32];
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int i = lane & 15, h = lane >> 4;
+    const int total_n_tiles = (N + 15) / 16;
+    const int n_tile0 = blockIdx.x * 2;
+    if (n_tile0 >= total_n_tiles) return;
+    const int n_tile = n_tile0 + h;
+    const int n0 = n_tile0 * 16 + i;
+    const int n1 = n0 + 16;
+    const int m0 = blockIdx.y * (TM * 64) + wave * (TM * 16);
+    const int tiles = K / 16;
+    const bool has_tile = (n_tile < total_n_tiles);
+    const unsigned* p_tile = has_tile ? (p + std::size_t(n_tile) * tiles * (8 * B)) : nullptr;
+
+    Fit8 acc0[TM] = {}, acc1[TM] = {};
+    for (int k0 = 0; k0 < tiles; k0 += 8) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int ks = u * 4 + wave;
+            const Fit4 w = has_tile ? fit_decode_shfl<B>(p_tile + std::size_t(k0 + ks) * (8 * B), i, h << 4)
+                                    : Fit4{0u, 0u, 0u, 0u};
+            const unsigned send0 = h ? w[0] : w[2];
+            const unsigned send1 = h ? w[1] : w[3];
+            const unsigned recv0 = __shfl_xor(send0, 16, 32);
+            const unsigned recv1 = __shfl_xor(send1, 16, 32);
+            sm_w0_lo[ks][lane] = h ? int(recv0) : int(w[0]);
+            sm_w0_hi[ks][lane] = h ? int(recv1) : int(w[1]);
+            sm_w1_lo[ks][lane] = h ? int(w[2]) : int(recv0);
+            sm_w1_hi[ks][lane] = h ? int(w[3]) : int(recv1);
+        }
+        __syncthreads();
+
+        if (m0 < M) {
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const int k = k0 + ks;
+                Fit2 act[TM];
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+                    const int m = m0 + 16 * j + i;
+                    act[j] = x[(std::size_t(k) * M + (m < M ? m : 0)) * 2 + h];
+                }
+                const Fit2 w0{sm_w0_lo[ks][lane], sm_w0_hi[ks][lane]};
+                const Fit2 w1{sm_w1_lo[ks][lane], sm_w1_hi[ks][lane]};
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+#ifdef __HIP_DEVICE_COMPILE__
+                    acc0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, act[j], false, w0, acc0[j], false);
+                    acc1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, act[j], false, w1, acc1[j], false);
+#endif
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (m0 < M) {
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int m = m0 + j * 16 + h * 8 + l;
+                if (m < M) {
+                    if (n0 < N) y[std::size_t(m) * N + n0] = fit_result(acc0[j][l], meta[m], s, n0);
+                    if (n1 < N) y[std::size_t(m) * N + n1] = fit_result(acc1[j][l], meta[m], s, n1);
+                }
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(128) void k_interleave_128(float* __restrict__ x, int total_heads) {
     const int head = blockIdx.x;
     if (head >= total_heads) return;
@@ -396,12 +487,16 @@ void launch_matmul(hipStream_t st, const MatrixDesc& W, const PreparedActivation
     auto mv = [&](auto size) {
         constexpr int m = decltype(size)::value;
         if constexpr (B == 8) k_fit_plain8_mv<m><<<(N + 3) / 4, 128, 0, st>>>(reinterpret_cast<const Fit4*>(p), q, act.meta, y, s, K, N);
-        else k_fit_mv<B, m><<<N / 16, 256, 0, st>>>(p, q, act.meta, y, s, K, N);
+        else k_fit_mv<B, m><<<N / 16, mv_ksplit(m) * 16, 0, st>>>(p, q, act.meta, y, s, K, N);
     };
     if (M == 1) mv(std::integral_constant<int, 1>{});
     else if (M == 2) mv(std::integral_constant<int, 2>{});
     else if (M == 3) mv(std::integral_constant<int, 3>{});
     else if (M == 4) mv(std::integral_constant<int, 4>{});
+    else if (M == 5) mv(std::integral_constant<int, 5>{});
+    else if (M == 6) mv(std::integral_constant<int, 6>{});
+    else if (M == 7) mv(std::integral_constant<int, 7>{});
+    else if (M == 8) mv(std::integral_constant<int, 8>{});
     else {
         if (M <= 16) {
             k_fit_mm_small<B, 1><<<dim3((N + 15) / 16, 1), 32, 0, st>>>(
@@ -410,6 +505,20 @@ void launch_matmul(hipStream_t st, const MatrixDesc& W, const PreparedActivation
             k_fit_mm_small<B, 2><<<dim3((N + 15) / 16, 1), 32, 0, st>>>(
                 p, static_cast<const Fit2*>(act.packed), act.meta, y, s, K, N, M);
         } else {
+            if constexpr (B != 8) {
+                if (M >= 128 && (K % 128) == 0) {
+                    const int total_n_tiles = (N + 15) / 16;
+                    const int n_blocks = (total_n_tiles + 1) / 2;
+                    if (M >= 192 && n_blocks > 144) {
+                        k_fit_mm_coop8<B, 4><<<dim3(n_blocks, (M + 255) / 256), 128, 0, st>>>(
+                            p, static_cast<const Fit2*>(act.packed), act.meta, y, s, K, N, M);
+                    } else {
+                        k_fit_mm_coop8<B, 2><<<dim3(n_blocks, (M + 127) / 128), 128, 0, st>>>(
+                            p, static_cast<const Fit2*>(act.packed), act.meta, y, s, K, N, M);
+                    }
+                    return;
+                }
+            }
             auto mm = [&](auto rows, auto waves) {
                 constexpr int TM = decltype(rows)::value;
                 constexpr int WN = decltype(waves)::value;
@@ -454,12 +563,12 @@ PreparedActivation prepare(hipStream_t stream, const float* x, int M, int K, int
         quant_src = tmp;
     }
     k_fit_quant<<<M, 256, 0, stream>>>(quant_src, q, meta, K);
-    if (M > 4) {
+    if (M > 8) {
         const int tiles = K / 16;
         k_fit_pack<<<dim3((tiles + 15) / 16, (M + 15) / 16), 256, 0, stream>>>(
             reinterpret_cast<const Fit4*>(q), reinterpret_cast<Fit4*>(tmp), tiles, M);
     }
-    return {M, K, rot_in, in_signs, q, tmp, meta};
+    return {M, K, rot_in, in_signs, q, M > 8 ? static_cast<const void*>(tmp) : nullptr, meta};
 }
 
 void linear_prepared(hipStream_t stream, const MatrixDesc& W, const PreparedActivation& act, float* y) {

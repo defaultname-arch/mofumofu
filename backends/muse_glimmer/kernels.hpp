@@ -223,6 +223,19 @@ void launch_scale_softcap_argmax(
     ArgmaxScratch * scratch,
     rdna4::runtime::SingleTransferDecodeOut * out);
 
+// Batched M-row variant of launch_scale_softcap_argmax (2 launches total for all M rows, bitwise identical).
+// scratch must hold at least M ArgmaxScratch entries; logits is [M, n_vocab]; out is [M].
+void launch_scale_softcap_argmax_rows(
+    hipStream_t stream,
+    float * logits,
+    int32_t n_vocab,
+    int32_t vocab_offset,
+    float logit_scale,
+    float softcap,
+    ArgmaxScratch * scratch,
+    rdna4::runtime::SingleTransferDecodeOut * out,
+    int32_t M);
+
 // Prefill multi-segment Q4_K x FP16 WMMA GEMM: Y_s[M, N_s] = X[M, K] * W_s^T for up to 4 segments in ONE
 // launch (e.g. Q | K | V | attn-gate). Bitwise identical to separate g4::launch_gemm_wmma_f16x_fast calls.
 struct Q4KGemmSeg {
@@ -278,8 +291,15 @@ void launch_dfl_to_f16(hipStream_t stream, const float * x, uint16_t * out, int6
 
 // Multi-row Q4_K x Q8_1 GEMV, M = 1..16 rows in one weight pass: Y[m][n] = sum_k W[n][k] X[m][k] (K % 256 == 0).
 // Waves stream 1 / 2 / 4 output rows sharing each activation load (by N; MOFU_MUSE_DFLASH_GEMV_RPW forces it).
+struct Q4KGemvSeg {
+    const void * W = nullptr;
+    float * Y = nullptr;
+    int32_t N = 0;
+};
 bool launch_verify_gemv_q4k(hipStream_t stream, const void * W, const g4::block_q8_1 * X, float * Y, int32_t M, int32_t N, int32_t K);
+bool launch_verify_gemv_q4k_multi(hipStream_t stream, const Q4KGemvSeg * segs, int32_t n_segs, const g4::block_q8_1 * X, int32_t M, int32_t K);
 bool launch_dfl_gemv_q4k(hipStream_t stream, const void * W, const g4::block_q8_1 * X, float * Y, int32_t M, int32_t N, int32_t K);
+bool launch_dfl_gemv_q4k_multi(hipStream_t stream, const Q4KGemvSeg * segs, int32_t n_segs, const g4::block_q8_1 * X, int32_t M, int32_t K);
 
 // Multi-row BF16 GEMV, M = 1..16: Y[m][n] = sum_k bf16(W[n][k]) X[m][k] (FP32 activations, K % 256 == 0).
 bool launch_dfl_gemv_bf16(hipStream_t stream, const uint16_t * W, const float * X, float * Y, int32_t M, int32_t N, int32_t K);

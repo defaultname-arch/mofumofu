@@ -30,8 +30,8 @@ struct PreparedActivation {
     int cols{};                        // K
     int rot_in{1};
     const std::uint8_t* in_signs{};
-    const std::int8_t* q{};            // [M, K] signed int8 (for M <= 4 GEMV)
-    const void* packed{};              // [K/16, M, 16] packed int8 (for M >= 5 WMMA, aliasing float rotation buffer)
+    const std::int8_t* q{};            // [M, K] signed int8 (for M <= 8 GEMV)
+    const void* packed{};              // [K/16, M, 16] packed int8 (for M >= 9 WMMA, aliasing float rotation buffer; null when M <= 8)
     const float2* meta{};              // [M] {scale = peak/127, sum_q}
 };
 

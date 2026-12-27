@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,6 +25,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <x86intrin.h>
+#endif
 
 namespace rdna4::runtime {
 
@@ -34,11 +44,21 @@ inline void check(hipError_t e, const char* what) {
 class MappedFile {
 public:
     explicit MappedFile(const std::filesystem::path& path) {
+#ifdef _WIN32
         file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         LARGE_INTEGER size{};
         if (file_ != INVALID_HANDLE_VALUE && GetFileSizeEx(file_, &size)) map_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (map_) data_ = static_cast<const std::uint8_t*>(MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0));
         size_ = Bytes(size.QuadPart);
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat st{};
+        if (fd_ >= 0 && ::fstat(fd_, &st) == 0 && st.st_size > 0) {
+            size_ = Bytes(st.st_size);
+            void* view = ::mmap(nullptr, static_cast<std::size_t>(size_), PROT_READ, MAP_SHARED, fd_, 0);
+            if (view != MAP_FAILED) data_ = static_cast<const std::uint8_t*>(view);
+        }
+#endif
         if (!data_) {
             close();
             throw std::runtime_error("cannot map " + path.string());
@@ -54,11 +74,20 @@ public:
 
 private:
     void close() {
+#ifdef _WIN32
         if (data_) UnmapViewOfFile(data_);
         if (map_) CloseHandle(map_);
         if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+        if (data_) ::munmap(const_cast<std::uint8_t*>(data_), static_cast<std::size_t>(size_));
+        if (fd_ >= 0) ::close(fd_);
+#endif
     }
+#ifdef _WIN32
     HANDLE file_ = INVALID_HANDLE_VALUE, map_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
     const std::uint8_t* data_ = nullptr;
     Bytes size_ = 0;
 };
@@ -115,10 +144,20 @@ private:
     }
     void loop(unsigned index) {
         if (index < cpus_.size()) {
+#ifdef _WIN32
             GROUP_AFFINITY one{};
             one.Group = WORD(cpus_[index] >> 16);
             one.Mask = KAFFINITY{1} << (cpus_[index] & 63);
             SetThreadGroupAffinity(GetCurrentThread(), &one, nullptr);
+#elif defined(__linux__)
+            const unsigned cpu = cpus_[index] & 0xFFFFu;
+            if (cpu < CPU_SETSIZE) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(cpu, &set);
+                (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            }
+#endif
         }
         std::uint64_t seen = 0;
         for (;;) {

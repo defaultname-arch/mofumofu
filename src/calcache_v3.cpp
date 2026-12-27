@@ -14,6 +14,7 @@
 #include <sstream>
 #include <tuple>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -21,6 +22,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace rdna4 {
 namespace {
@@ -150,11 +158,18 @@ std::string file_hash(const std::filesystem::path& path) {
 }
 
 std::string calibration_build_id() {
+#ifdef _WIN32
     std::wstring path(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length == path.size()) return {};
     path.resize(length);
     return file_hash(path);
+#else
+    std::error_code ec;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || path.empty()) return {};
+    return file_hash(path);
+#endif
 }
 
 std::string model_fingerprint(const WeightIndex& weights) {
@@ -195,7 +210,8 @@ bool write_model_split(const std::filesystem::path& directory, std::string_view 
     if (!key_ok(key) || !valid_split(record)) return false;
     const auto path = directory / ("splits-" + std::string(key) + ".profile");
     auto lock_path = path;
-    lock_path += L".lock";
+    lock_path += ".lock";
+#ifdef _WIN32
     struct File {
         HANDLE value;
         ~File() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
@@ -204,6 +220,16 @@ bool write_model_split(const std::filesystem::path& directory, std::string_view 
     OVERLAPPED range{};
     if (lock.value == INVALID_HANDLE_VALUE || !LockFileEx(lock.value, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range))
         return false;
+#else
+    struct File {
+        int fd;
+        ~File() { if (fd >= 0) ::close(fd); }
+    } lock{::open(lock_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644)};
+    if (lock.fd < 0) return false;
+    while (::flock(lock.fd, LOCK_EX) != 0) {
+        if (errno != EINTR) return false;
+    }
+#endif
     auto splits = read_model_splits(directory, key);
     const auto match = std::find_if(splits.begin(), splits.end(), [&](const auto& row) {
         return std::tie(row.model_hash, row.small_pci_bus, row.large_pci_bus) ==
@@ -294,6 +320,7 @@ bool write_profile(const std::filesystem::path& path, const std::string& data) {
     static std::atomic_uint64_t sequence{};
     for (unsigned attempt = 0; attempt < 16; ++attempt) {
         auto temp = path;
+#ifdef _WIN32
         temp += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                 std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
         HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -309,6 +336,26 @@ bool write_profile(const std::filesystem::path& path, const std::string& data) {
         if (success && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
             return true;
         DeleteFileW(temp.c_str());
+#else
+        temp += ".tmp-" + std::to_string(::getpid()) + "-" +
+                std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+        const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        std::size_t off = 0;
+        bool success = true;
+        while (success && off < data.size()) {
+            const ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+            if (w > 0) off += static_cast<std::size_t>(w);
+            else if (!(w < 0 && errno == EINTR)) success = false;
+        }
+        success = ::fsync(fd) == 0 && success;
+        success = ::close(fd) == 0 && success;
+        if (success && std::rename(temp.c_str(), path.c_str()) == 0) return true;
+        ::unlink(temp.c_str());
+#endif
         return false;
     }
     return false;

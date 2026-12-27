@@ -129,8 +129,9 @@ GpuResult benchmark_gpu(bool quick) {
         CK(hipStreamSynchronize(s));
         if (std::memcmp(src.p, dst.p, bytes) != 0) throw std::runtime_error("H2D/D2H roundtrip mismatch");
     }
-    {  // D2D copy, 128 MiB (device 256 MiB), counted as read + write.
-        const size_t bytes = (quick ? 32 : 128) * MiB, n = bytes / 4;
+    {  // D2D copy, 128 MiB (device 256 MiB), counted as read + write. Also in quick mode: 32 MiB stayed in the
+       // 64 MB Infinity Cache of an RX 9070 XT and read 1.66 TB/s.
+        const size_t bytes = 128 * MiB, n = bytes / 4;
         const uint32_t seed = 0x9E3779B9U;
         Buf<false> a(bytes), b(bytes), bad(sizeof(unsigned long long));
         fill_u32<<<GRID, BLK, 0, s>>>(a.as<uint32_t>(), n, seed);

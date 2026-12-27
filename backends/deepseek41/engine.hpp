@@ -1084,6 +1084,17 @@ private:
     int win_wall_clock_khz_raw_ = 0;      // hipDeviceAttributeWallClockRate as queried (level 3)
     double win_wall_clock_khz_ = 100000.0;
     std::vector<void*> pf_host_regs_;     // hipHostRegister ranges of the expert mapping (prefetch)
+#ifndef _WIN32
+    // Linux registers the file pages without locking them, and only the GPU reads them, so the kernel sees them as
+    // cold. keep_resident() reads a byte of each page now and then (see start_keep_resident in engine.cpp).
+    std::vector<std::pair<const uint8_t*, size_t>> pf_reg_ranges_;
+    std::thread resident_thread_;
+    std::atomic<bool> resident_stop_{false};
+    std::mutex resident_mu_;
+    std::condition_variable resident_cv_;
+    void start_keep_resident();
+    void stop_keep_resident();
+#endif
     static constexpr int kPregateTop = 16;    // predicted ids recorded per look-ahead layer
     static constexpr int kPregateAhead = 2;   // look-ahead layers (l + 1, l + 2)
     std::thread warm_thread_;

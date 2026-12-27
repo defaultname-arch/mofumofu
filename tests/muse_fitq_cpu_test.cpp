@@ -23,6 +23,16 @@
 
 using namespace rdna4;
 namespace fs = std::filesystem;
+
+// A model under D:/llm-models; on Linux also where a dual boot mounts drive D, if D:/ has none.
+[[maybe_unused]] static fs::path usual_model(const char* relative) {
+    fs::path path = fs::path("D:/llm-models") / relative;
+#ifndef _WIN32
+    std::error_code ec;
+    if (!fs::exists(path, ec)) path = fs::path("/mnt/d/llm-models") / relative;
+#endif
+    return path;
+}
 namespace fq = rdna4::fitq;
 
 namespace {
@@ -910,7 +920,7 @@ void test_tokenizer() {
 
 int test_files() {
     const auto* env = std::getenv("MOFU_MUSE_FITQ_DIR");
-    const fs::path root = env && *env ? env : "D:/llm-models/Muse-Glimmer-1.5-30B-FITQ-Lightning";
+    const fs::path root = env && *env ? fs::path(env) : usual_model("Muse-Glimmer-1.5-30B-FITQ-Lightning");
     if (!fs::exists(root / "t4" / "model.fitq")) {
         std::cout << "skipped: no " << root.string() << '\n';
         return 77;

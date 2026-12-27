@@ -19,13 +19,21 @@
 #include <iomanip>
 #include <optional>
 #include <algorithm>
+#include <csignal>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <io.h>
 #include <process.h>
+#else
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
 // Upper bound accepted by --ctx. The model may allow less, and the planner decides whether a context actually fits.
 static constexpr unsigned max_cli_context=rdna4::longest_context;
@@ -36,7 +44,21 @@ static constexpr unsigned max_cli_context=rdna4::longest_context;
 using namespace rdna4;
 namespace fs=std::filesystem;
 
-static unsigned number(const wchar_t* str) {
+#ifdef _WIN32
+using ArgChar = wchar_t;
+using ArgView = std::wstring_view;
+#define ARG(s) L##s
+static const ArgChar* env_get(const ArgChar* key) { return _wgetenv(key); }
+static bool env_set(const ArgChar* key, const ArgChar* value) { return _wputenv_s(key, value) == 0; }
+#else
+using ArgChar = char;
+using ArgView = std::string_view;
+#define ARG(s) s
+static const ArgChar* env_get(const ArgChar* key) { return std::getenv(key); }
+static bool env_set(const ArgChar* key, const ArgChar* value) { return ::setenv(key, value, 1) == 0; }
+#endif
+
+static unsigned number(const ArgChar* str) {
     auto s=fs::path(str).string();
     unsigned n{};
     auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),n);
@@ -44,32 +66,37 @@ static unsigned number(const wchar_t* str) {
         throw std::invalid_argument("invalid number");
     return n;
 }
-static bool is_number(const wchar_t* str) {
-    return *str && std::all_of(str,str+std::wcslen(str),[](wchar_t c){return c>=L'0' && c<=L'9';});
+static bool is_number(const ArgChar* str) {
+    ArgView sv(str);
+    return !sv.empty() && std::all_of(sv.begin(),sv.end(),[](ArgChar c){return c>=ArgChar('0') && c<=ArgChar('9');});
 }
 
-static std::string utf8_arg(std::wstring_view wide) {
-    if(wide.empty()) return {};
-    if(wide.size()>INT_MAX) throw std::invalid_argument("UTF-16 input is too long");
-    const auto length=static_cast<int>(wide.size());
-    const auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide.data(),length,nullptr,0,nullptr,nullptr);
+static std::string utf8_arg(ArgView text) {
+#ifdef _WIN32
+    if(text.empty()) return {};
+    if(text.size()>INT_MAX) throw std::invalid_argument("UTF-16 input is too long");
+    const auto length=static_cast<int>(text.size());
+    const auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),length,nullptr,0,nullptr,nullptr);
     if(!n) throw std::invalid_argument("invalid UTF-16 input");
-    std::string text(n,'\0');
-    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide.data(),length,text.data(),n,nullptr,nullptr))
+    std::string out(n,'\0');
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),length,out.data(),n,nullptr,nullptr))
         throw std::invalid_argument("invalid UTF-16 input");
-    return text;
+    return out;
+#else
+    return std::string(text);
+#endif
 }
 template<class T>
-static T numeric_arg(std::wstring_view wide) {
-    const auto text=utf8_arg(wide);
+static T numeric_arg(ArgView arg) {
+    const auto text=utf8_arg(arg);
     T value{};
     const auto [end,error]=std::from_chars(text.data(),text.data()+text.size(),value);
     if(error!=std::errc{} || end!=text.data()+text.size()) throw std::invalid_argument("invalid number");
     return value;
 }
 
-static std::optional<unsigned> env_number(const wchar_t* key) {
-    const auto* value=_wgetenv(key);
+static std::optional<unsigned> env_number(const ArgChar* key) {
+    const auto* value=env_get(key);
     return value && *value ? std::optional{number(value)} : std::nullopt;
 }
 
@@ -110,6 +137,33 @@ static Mem mem_sample() {
     c.cb=sizeof(c);
     if(K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c),sizeof(c)))
         return {c.PageFaultCount,c.WorkingSetSize,c.PeakWorkingSetSize,c.PrivateUsage};
+#else
+    Mem m{};
+    struct rusage ru{};
+    if(::getrusage(RUSAGE_SELF,&ru)==0) {
+        m.faults=std::uint64_t(ru.ru_majflt+ru.ru_minflt);
+        m.peak_ws=std::uint64_t(ru.ru_maxrss)*1024ull;
+    }
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    std::uint64_t anon=0,shmem=0;
+    while(std::getline(in,line)) {
+        const auto read_kib=[&](std::string_view prefix, std::uint64_t& out) {
+            if(!line.starts_with(prefix)) return;
+            std::size_t p=prefix.size();
+            while(p<line.size() && (line[p]==' ' || line[p]=='\t')) ++p;
+            std::uint64_t kib=0;
+            if(std::from_chars(line.data()+p,line.data()+line.size(),kib).ec==std::errc{}) out=kib*1024ull;
+        };
+        read_kib("VmRSS:",m.ws);
+        read_kib("VmHWM:",m.peak_ws);
+        read_kib("RssAnon:",anon);
+        read_kib("RssShmem:",shmem);
+    }
+    // Like PrivateUsage on Windows: resident anonymous memory plus hipHostMalloc's pinned memory, which Linux
+    // counts as shared memory (VmData is address space and missed 21 GB of pinned Qwen4 experts).
+    m.priv=anon+shmem;
+    return m;
 #endif
     return {};
 }
@@ -147,9 +201,15 @@ static std::string path_text(const fs::path& p) {
 }
 
 static fs::path executable_path() {
+#ifdef _WIN32
     wchar_t exe[32768];
     const auto n=GetModuleFileNameW(nullptr,exe,32768);
     return n && n<std::size(exe)?fs::path(std::wstring_view(exe,n)):fs::path{};
+#else
+    std::error_code ec;
+    const auto p=fs::read_symlink("/proc/self/exe",ec);
+    return ec?fs::path{}:p;
+#endif
 }
 
 struct CalibrationLookup {
@@ -224,16 +284,39 @@ static CalibrationLookup lookup_calibration(const HardwareProfile& h, bool measu
     CalibrationLookup result;
     const auto exe=executable_path();
     if(exe.empty()) return result;
+#ifdef _WIN32
     result.calibrator=exe.parent_path()/L"mofu-calibrate.exe";
     result.key=calibration_key_v3(h,file_hash(result.calibrator));
     if(const auto* appdata=_wgetenv(L"LOCALAPPDATA");appdata && *appdata)
         result.directory=fs::path(appdata)/"mofu"/"profiles";
+#else
+    result.calibrator=exe.parent_path()/"mofu-calibrate";
+    result.key=calibration_key_v3(h,file_hash(result.calibrator));
+    if(const auto* xdg=std::getenv("XDG_CACHE_HOME");xdg && *xdg)
+        result.directory=fs::path(xdg)/"mofu"/"profiles";
+    else if(const auto* home=std::getenv("HOME");home && *home)
+        result.directory=fs::path(home)/".cache"/"mofu"/"profiles";
+#endif
     result.profile=read_planner_calibration(h,result);
     if(measure_if_missing && result.profile.cpu.empty() && !result.key.empty() && !result.directory.empty() &&
        !h.gpus.empty()) {
+        int status=-1;
+#ifdef _WIN32
         const auto* calibrator=result.calibrator.c_str();
-        const auto status=_wspawnl(_P_WAIT,calibrator,L"mofu-calibrate.exe",L"--all-devices",L"--quick",L"--quiet",
-                                  static_cast<const wchar_t*>(nullptr));
+        status=int(_wspawnl(_P_WAIT,calibrator,L"mofu-calibrate.exe",L"--all-devices",L"--quick",L"--quiet",
+                            static_cast<const wchar_t*>(nullptr)));
+#else
+        const std::string cal=result.calibrator.string();
+        char a0[]="mofu-calibrate", a1[]="--all-devices", a2[]="--quick", a3[]="--quiet";
+        char* const argv_child[]={a0,a1,a2,a3,nullptr};
+        pid_t pid=-1;
+        if(::posix_spawn(&pid,cal.c_str(),nullptr,nullptr,argv_child,environ)==0) {
+            int ws=0;
+            pid_t waited=-1;
+            while((waited=::waitpid(pid,&ws,0))<0 && errno==EINTR) {}
+            if(waited==pid && WIFEXITED(ws)) status=WEXITSTATUS(ws);
+        }
+#endif
         if(status==0) result.profile=read_planner_calibration(h,result);
         else std::cerr<<"note: quick calibration unavailable; using hardware defaults\n";
     }
@@ -270,8 +353,9 @@ static int doctor(bool json) {
            <<" | AVX2="<<h.cpu.avx2<<" AVX-VNNI="<<h.cpu.avx_vnni<<" AVX-512="<<h.cpu.avx512f<<'\n'
            <<"Physical RAM "<<h.available_ram/MiB<<" / "<<h.total_ram/MiB<<" MiB available";
         if(h.installed_ram) out<<" ("<<h.installed_ram/MiB<<" MiB installed)";
-        out<<"\nCommit "<<h.available_commit/MiB<<" / "<<h.commit_limit/MiB<<" MiB available\n"
-           <<"Calibration v3 cache "<<cache<<" ("<<calibration.gpu.size()<<" GPU profiles)\n";
+        if(h.commit_limit) out<<"\nCommit "<<h.available_commit/MiB<<" / "<<h.commit_limit/MiB<<" MiB available\n";
+        else out<<"\nCommit limit not enforced (kernel overcommit)\n";
+        out<<"Calibration v3 cache "<<cache<<" ("<<calibration.gpu.size()<<" GPU profiles)\n";
     }
     bool first=true;
     for(const auto id:order) {
@@ -290,7 +374,11 @@ static int doctor(bool json) {
         } else {
             out<<"HIP "<<id<<" "<<g.name<<" ("<<g.arch<<", "<<g.pci_bus<<") | VRAM "
                <<g.vram_free/MiB<<" / "<<g.vram_total/MiB<<" MiB free | display="<<display
+#ifdef _WIN32
                <<" | WDDM NON_LOCAL pin budget "<<pin/MiB<<" MiB"
+#else
+               <<" | pinned host budget "<<pin/MiB<<" MiB"
+#endif
                <<(g.wddm_shared_known?"":" (estimated)")<<'\n';
         }
         first=false;
@@ -386,18 +474,22 @@ static void jtelemetry(std::ostream& j, const SpeculativeTelemetry& t) {
 // Environment variables that change backend behavior. Recorded so runs are comparable.
 static std::vector<std::pair<std::string,std::string>> tuning_env() {
     std::vector<std::pair<std::string,std::string>> out;
+    const auto collect=[&](std::string_view kv) {
+        auto eq=kv.find('=');
+        if(eq==0 || eq==std::string_view::npos) return;
+        auto k=kv.substr(0,eq);
+        if(k.starts_with("DSV41_") || k.starts_with("G4_") || k.starts_with("MOFU_") ||
+           k=="HIP_VISIBLE_DEVICES" || k=="GPU_MAX_HW_QUEUES")
+            out.emplace_back(std::string(k),std::string(kv.substr(eq+1)));
+    };
 #ifdef _WIN32
     if(auto* block=GetEnvironmentStringsA()) {
-        for(const char* p=block;*p;p+=std::strlen(p)+1) {
-            std::string_view kv=p;
-            auto eq=kv.find('=');
-            if(eq==0 || eq==std::string_view::npos) continue;
-            auto k=kv.substr(0,eq);
-            if(k.starts_with("DSV41_") || k.starts_with("G4_") || k.starts_with("MOFU_") ||
-               k=="HIP_VISIBLE_DEVICES" || k=="GPU_MAX_HW_QUEUES")
-                out.emplace_back(std::string(k),std::string(kv.substr(eq+1)));
-        }
+        for(const char* p=block;*p;p+=std::strlen(p)+1) collect(p);
         FreeEnvironmentStringsA(block);
+    }
+#else
+    if(environ) {
+        for(char** ep=environ;*ep;++ep) collect(*ep);
     }
 #endif
     std::sort(out.begin(),out.end());
@@ -435,6 +527,7 @@ struct PassRec : SpeculativeTelemetry {
 };
 
 static bool read_chat_line(std::string& line) {
+#ifdef _WIN32
     const auto input=GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode{};
     if(!GetConsoleMode(input,&mode)) {
@@ -453,6 +546,11 @@ static bool read_chat_line(std::string& line) {
     while(!wide.empty() && (wide.back()==L'\r' || wide.back()==L'\n')) wide.pop_back();
     line=utf8_arg(wide);
     return true;
+#else
+    if(!std::getline(std::cin,line)) return false;
+    if(!line.empty() && line.back()=='\r') line.pop_back();
+    return true;
+#endif
 }
 
 static void set_text_prompt(GenerationRequest& request, const Tokenizer& tokenizer, std::span<const ChatMessage> messages,
@@ -561,12 +659,19 @@ static int text_console(Session& session, SpeculativeSession* spec, const Tokeni
 }
 
 static std::atomic<bool> stop_server{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
+#ifdef _WIN32
 static BOOL WINAPI handle_server_interrupt(DWORD event) {
     if(event!=CTRL_C_EVENT && event!=CTRL_BREAK_EVENT) return FALSE;
     stop_server.store(true,std::memory_order_relaxed);
     return TRUE;
 }
+#else
+static void handle_server_signal(int) {
+    stop_server.store(true,std::memory_order_relaxed);
+}
+#endif
 
 // Browsers cannot open wildcard listen addresses; show the loopback form for those.
 static std::string browse_url(const std::string& host, std::uint16_t port) {
@@ -585,12 +690,25 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
     options.info.context=inference.context;
     options.hardware_provider=[] { return hardware(); };
     Server server(std::move(options),session,tokenizer,path_text(model.filename()),inference.context,spec);
-    stop_server=false;
+    stop_server.store(false,std::memory_order_relaxed);
+#ifdef _WIN32
     if(!SetConsoleCtrlHandler(handle_server_interrupt,TRUE))
         throw std::runtime_error("cannot install the server console control handler");
     struct Unregister {
         ~Unregister() { SetConsoleCtrlHandler(handle_server_interrupt,FALSE); }
     } unregister;
+#else
+    struct sigaction sa{}, old_int{}, old_term{};
+    sa.sa_handler=handle_server_signal;
+    sa.sa_flags=SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if(::sigaction(SIGINT,&sa,&old_int)!=0 || ::sigaction(SIGTERM,&sa,&old_term)!=0)
+        throw std::runtime_error("cannot install the server signal handler");
+    struct Unregister {
+        struct sigaction prev_int, prev_term;
+        ~Unregister() { ::sigaction(SIGINT,&prev_int,nullptr); ::sigaction(SIGTERM,&prev_term,nullptr); }
+    } unregister{old_int,old_term};
+#endif
     server.start([device=inference.primary] {
         if(hipSetDevice(device)!=hipSuccess) throw std::runtime_error("cannot select the inference worker GPU");
     });
@@ -599,7 +717,7 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
              <<"  |  OpenAI API: "<<browse_url(host,server.port())<<"v1\n";
     if(open_to_network)
         std::cerr<<"Warning: listening beyond loopback without --api-key; anyone who can reach this port can run prompts.\n";
-    while(!stop_server.load(std::memory_order_relaxed)) Sleep(100);
+    while(!stop_server.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.stop();
     return 0;
 }
@@ -608,6 +726,7 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
 // redirected output present every line on stderr as an error. The destructor gives stderr back, so the message of
 // an exception that ends the program still goes there.
 class StatusOnStdout {
+#ifdef _WIN32
     int saved_=-1;
 public:
     StatusOnStdout() {
@@ -628,26 +747,31 @@ public:
         _dup2(saved_,_fileno(stderr));
         _close(saved_);
     }
+#else
+public:
+    StatusOnStdout()=default;
+    ~StatusOnStdout()=default;
+#endif
     StatusOnStdout(const StatusOnStdout&)=delete;
     StatusOnStdout& operator=(const StatusOnStdout&)=delete;
 };
 
-static int mofu_main(int argc,wchar_t** argv) try {
+static int mofu_main(int argc,ArgChar** argv) try {
     using Clock=std::chrono::steady_clock;
-    if(argc>=2 && std::wstring_view(argv[1])==L"doctor") {
-        const bool json=argc==3 && std::wstring_view(argv[2])==L"--json";
+    if(argc>=2 && ArgView(argv[1])==ARG("doctor")) {
+        const bool json=argc==3 && ArgView(argv[2])==ARG("--json");
         if(argc!=2 && !json) throw std::invalid_argument("usage: mofu doctor [--json]");
         return doctor(json);
     }
-    if(argc==2 && std::wstring_view(argv[1])==L"--version") {
+    if(argc==2 && ArgView(argv[1])==ARG("--version")) {
         std::cout<<"mofu " MOFU_VERSION_STRING "\n";
         return 0;
     }
-    const bool serve=argc>=2 && std::wstring_view(argv[1])==L"serve";
+    const bool serve=argc>=2 && ArgView(argv[1])==ARG("serve");
     std::optional<StatusOnStdout> status;
     if(serve) status.emplace();
-    if(argc<2 || std::wstring_view(argv[1])==L"--help" ||
-       (serve && (argc==2 || (argc==3 && std::wstring_view(argv[2])==L"--help")))) {
+    if(argc<2 || ArgView(argv[1])==ARG("--help") ||
+       (serve && (argc==2 || (argc==3 && ArgView(argv[2])==ARG("--help"))))) {
         std::cout<<"mofu --version\n"
                    "mofu doctor [--json]\n"
                    "mofu serve FIRST.gguf [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--allow-origin URL|*]\n"
@@ -722,84 +846,84 @@ static int mofu_main(int argc,wchar_t** argv) try {
     bool explicit_steps=false;
     std::vector<int32_t> ids;
     for(int i=model_arg+1;i<argc;++i) {
-        std::wstring_view k=argv[i];
-        if(k==L"--plan-only") { plan_only=true; continue; }
-        if(k==L"--draft-lookup") { draft_lookup=true; continue; }
-        if(k==L"--skip-calibrate") { skip_calibrate=true; continue; }
-        if(k==L"--chat") { chat=true; continue; }
-        if(k==L"--no-chat-template") { raw=true; continue; }
-        if(k==L"--auto-plan" || k==L"--no-plan") { auto_plan=k==L"--auto-plan"; continue; }
-        if(k==L"--repeat") {
+        ArgView k=argv[i];
+        if(k==ARG("--plan-only")) { plan_only=true; continue; }
+        if(k==ARG("--draft-lookup")) { draft_lookup=true; continue; }
+        if(k==ARG("--skip-calibrate")) { skip_calibrate=true; continue; }
+        if(k==ARG("--chat")) { chat=true; continue; }
+        if(k==ARG("--no-chat-template")) { raw=true; continue; }
+        if(k==ARG("--auto-plan") || k==ARG("--no-plan")) { auto_plan=k==ARG("--auto-plan"); continue; }
+        if(k==ARG("--repeat")) {
             extra_passes=(i+1<argc && is_number(argv[i+1]))?number(argv[++i]):1;
             continue;
         }
         if(++i>=argc) throw std::invalid_argument("missing argument");
-        std::wstring_view v=argv[i];
-        if(k==L"--tokens") {
+        ArgView v=argv[i];
+        if(k==ARG("--tokens")) {
             if(!is_number(argv[i])) throw std::invalid_argument("--tokens requires at least one ID");
             do { ids.push_back(int32_t(number(argv[i++]))); } while(i<argc && is_number(argv[i]));
             --i;
-        } else if(k==L"--prompt" || k==L"-p") prompt=utf8_arg(v);
-        else if(k==L"--system") system=utf8_arg(v);
-        else if(k==L"--stop") {
+        } else if(k==ARG("--prompt") || k==ARG("-p")) prompt=utf8_arg(v);
+        else if(k==ARG("--system")) system=utf8_arg(v);
+        else if(k==ARG("--stop")) {
             if(v.empty()) throw std::invalid_argument("--stop expects a non-empty string");
             generation.stop_strings.push_back(utf8_arg(v));
         }
-        else if(k==L"--max-tokens" || k==L"-n") max_tokens=number(argv[i]);
-        else if(k==L"--temp") { generation.sampler.temperature=numeric_arg<float>(v); sampling_flags=true; }
-        else if(k==L"--top-k") { generation.sampler.top_k=number(argv[i]); sampling_flags=true; }
-        else if(k==L"--top-p") { generation.sampler.top_p=numeric_arg<float>(v); sampling_flags=true; }
-        else if(k==L"--min-p") { generation.sampler.min_p=numeric_arg<float>(v); sampling_flags=true; }
-        else if(k==L"--repeat-penalty") { generation.sampler.repeat_penalty=numeric_arg<float>(v); sampling_flags=true; }
-        else if(k==L"--seed") { generation.sampler.seed=numeric_arg<std::uint64_t>(v); sampling_flags=true; }
-        else if(k==L"--dump") dump=argv[i];
-        else if(k==L"--json") json_out=argv[i];
-        else if(k==L"--tokens-file") tokens_file=argv[i];
-        else if(k==L"--force") force_file=argv[i];
-        else if(k==L"--draft") {
+        else if(k==ARG("--max-tokens") || k==ARG("-n")) max_tokens=number(argv[i]);
+        else if(k==ARG("--temp")) { generation.sampler.temperature=numeric_arg<float>(v); sampling_flags=true; }
+        else if(k==ARG("--top-k")) { generation.sampler.top_k=number(argv[i]); sampling_flags=true; }
+        else if(k==ARG("--top-p")) { generation.sampler.top_p=numeric_arg<float>(v); sampling_flags=true; }
+        else if(k==ARG("--min-p")) { generation.sampler.min_p=numeric_arg<float>(v); sampling_flags=true; }
+        else if(k==ARG("--repeat-penalty")) { generation.sampler.repeat_penalty=numeric_arg<float>(v); sampling_flags=true; }
+        else if(k==ARG("--seed")) { generation.sampler.seed=numeric_arg<std::uint64_t>(v); sampling_flags=true; }
+        else if(k==ARG("--dump")) dump=argv[i];
+        else if(k==ARG("--json")) json_out=argv[i];
+        else if(k==ARG("--tokens-file")) tokens_file=argv[i];
+        else if(k==ARG("--force")) force_file=argv[i];
+        else if(k==ARG("--draft")) {
             if(v.empty()) throw std::invalid_argument("--draft expects a model path");
             draft_path=argv[i];
         }
-        else if(k==L"--draft-topk") draft_topk=int(number(argv[i]));
-        else if(k==L"--muse-split") o.dense_ratio_small=numeric_arg<double>(v);
-        else if(serve && k==L"--host") {
+        else if(k==ARG("--draft-topk")) draft_topk=int(number(argv[i]));
+        else if(k==ARG("--muse-split")) o.dense_ratio_small=numeric_arg<double>(v);
+        else if(serve && k==ARG("--host")) {
             if(v.empty()) throw std::invalid_argument("--host expects a host name or address");
             server_options.host=utf8_arg(v);
         }
-        else if(serve && k==L"--port") server_options.port=numeric_arg<std::uint16_t>(v);
-        else if(serve && k==L"--api-key") {
+        else if(serve && k==ARG("--port")) server_options.port=numeric_arg<std::uint16_t>(v);
+        else if(serve && k==ARG("--api-key")) {
             if(v.empty()) throw std::invalid_argument("--api-key expects a non-empty key");
             server_options.api_key=utf8_arg(v);
         }
-        else if(serve && k==L"--allow-origin") {
+        else if(serve && k==ARG("--allow-origin")) {
             if(v.empty()) throw std::invalid_argument("--allow-origin expects an origin such as http://host:port or *");
             server_options.allowed_origins.push_back(utf8_arg(v));
             // Reject a malformed origin now rather than after the model has loaded.
             (void)normalize_allowed_origins({server_options.allowed_origins.back()});
         }
-        else if(serve && k==L"--mmproj") {
+        else if(serve && k==ARG("--mmproj")) {
             if(v.empty()) throw std::invalid_argument("--mmproj expects a GGUF file");
             mmproj=argv[i];
         }
-        else if(serve && k==L"--image-max-tokens") image_max_tokens=number(argv[i]);
-        else if(serve && k==L"--vision-device") vision_device=number(argv[i]);
-        else if(k==L"--primary" || k==L"--gpu") o.primary=int(number(argv[i]));
-        else if(k==L"--secondary") {o.secondary=v==L"-1"?-1:int(number(argv[i]));explicit_secondary=true;}
-        else if(k==L"--steps") { steps=number(argv[i]); explicit_steps=true; }
-        else if(k==L"--warmup") warmup=number(argv[i]);
-        else if(k==L"--ctx") o.context=number(argv[i]);
-        else if(k==L"--batch") {o.batch=number(argv[i]);o.explicit_batch=true;}
-        else if(k==L"--threads") threads=number(argv[i]);
-        else if(k==L"--host-limit") host_limit=Bytes{number(argv[i])}*MiB;
-        else if(k==L"--vram-limit") vram_limit=Bytes{number(argv[i])}*MiB;
-        else if(k==L"--reset-mode") {
-            if(v==L"kv") o.reset_mode=ResetMode::Kv;
-            else if(v==L"full") o.reset_mode=ResetMode::Full;
+        else if(serve && k==ARG("--image-max-tokens")) image_max_tokens=number(argv[i]);
+        else if(serve && k==ARG("--vision-device")) vision_device=number(argv[i]);
+        else if(k==ARG("--primary") || k==ARG("--gpu")) o.primary=int(number(argv[i]));
+        else if(k==ARG("--secondary")) {o.secondary=v==ARG("-1")?-1:int(number(argv[i]));explicit_secondary=true;}
+        else if(k==ARG("--steps")) { steps=number(argv[i]); explicit_steps=true; }
+        else if(k==ARG("--warmup")) warmup=number(argv[i]);
+        else if(k==ARG("--ctx")) o.context=number(argv[i]);
+        else if(k==ARG("--batch")) {o.batch=number(argv[i]);o.explicit_batch=true;}
+        else if(k==ARG("--threads")) threads=number(argv[i]);
+        else if(k==ARG("--host-limit")) host_limit=Bytes{number(argv[i])}*MiB;
+        else if(k==ARG("--vram-limit")) vram_limit=Bytes{number(argv[i])}*MiB;
+        else if(k==ARG("--reset-mode")) {
+            if(v==ARG("kv")) o.reset_mode=ResetMode::Kv;
+            else if(v==ARG("full")) o.reset_mode=ResetMode::Full;
             else throw std::invalid_argument("--reset-mode expects kv or full");
-        } else if(k==L"--placement") {
-            if(v==L"frozen") placement=Placement::Frozen;
-            else if(v==L"async") placement=Placement::Async;
-            else if(v==L"epoch") placement=Placement::Epoch;
+        } else if(k==ARG("--placement")) {
+            if(v==ARG("frozen")) placement=Placement::Frozen;
+            else if(v==ARG("async")) placement=Placement::Async;
+            else if(v==ARG("epoch")) placement=Placement::Epoch;
             else throw std::invalid_argument("--placement expects frozen, async or epoch");
         } else throw std::invalid_argument("unknown argument");
     }
@@ -849,15 +973,15 @@ static int mofu_main(int argc,wchar_t** argv) try {
     if(!plan_only && qwen35) throw std::runtime_error(qwen35_unavailable(w.model));
 #endif
     if(o.context>max_context(w)) throw std::invalid_argument(context_too_long(w,o.context));
-    const auto* draft_env=qwen4exp?L"MOFU_QFN_DFLASH2":gemma_moe?L"MOFU_G4MOE_DRAFT":nemochonk?L"MOFU_NEMO_DRAFT":muse?L"MOFU_MUSE_DRAFT":nullptr;
+    const auto* draft_env=qwen4exp?ARG("MOFU_QFN_DFLASH2"):gemma_moe?ARG("MOFU_G4MOE_DRAFT"):nemochonk?ARG("MOFU_NEMO_DRAFT"):muse?ARG("MOFU_MUSE_DRAFT"):nullptr;
     if(!draft_path.empty() && !gemma && !draft_env)
         throw std::invalid_argument("--draft requires Gemma 31B, Gemma 26B A4B, Muse, NemoChonk or Qwen3.8 Flash Next");
     if(draft_topk && !gemma) throw std::invalid_argument("--draft-topk applies to Gemma 31B MTP only");
     if(draft_env) {
         if(!draft_path.empty()) {
-            if(_wputenv_s(draft_env,draft_path.c_str())) throw std::runtime_error("cannot set draft backend environment");
-        } else if(const auto* value=_wgetenv(draft_env);value && *value) {
-            if(!qwen4exp || std::wstring_view(value)!=L"0") draft_path=value;
+            if(!env_set(draft_env,draft_path.c_str())) throw std::runtime_error("cannot set draft backend environment");
+        } else if(const auto* value=env_get(draft_env);value && *value) {
+            if(!qwen4exp || ArgView(value)!=ARG("0")) draft_path=value;
         }
     }
     // Read before any GPU work: a wrong or damaged drafter fails here.
@@ -867,10 +991,10 @@ static int mofu_main(int argc,wchar_t** argv) try {
         throw std::runtime_error("FITQ drafters require a Muse FITQ target checkpoint; use the GGUF DFlash-2 drafter with a GGUF target");
     // The file of Qwen4 35B has its own draft layer. MOFU_QWEN4_DRAFT=0 leaves it out.
     const bool qwen4=family=="qwen4-35b-a3b";
-    const auto* own_draft_env=_wgetenv(L"MOFU_QWEN4_DRAFT");
+    const auto* own_draft_env=env_get(ARG("MOFU_QWEN4_DRAFT"));
     const bool own_draft=qwen4 && w.model.nextn && (serve || text_mode) && !draft_lookup && draft_path.empty() &&
-        !(own_draft_env && std::wstring_view(own_draft_env)==L"0");
-    if(qwen4 && !own_draft && _wputenv_s(L"MOFU_QWEN4_DRAFT",L"0")) throw std::runtime_error("cannot set draft backend environment");
+        !(own_draft_env && ArgView(own_draft_env)==ARG("0"));
+    if(qwen4 && !own_draft && !env_set(ARG("MOFU_QWEN4_DRAFT"),ARG("0"))) throw std::runtime_error("cannot set draft backend environment");
     const bool use_draft=!draft_path.empty() || own_draft;
     if(draft_lookup && (use_draft || !dump.empty()))
         throw std::invalid_argument("--draft-lookup cannot be combined with --draft or --dump");
@@ -878,7 +1002,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
         throw std::invalid_argument("--force does not combine with speculative decoding");
     if(muse || generic) {
         if(!o.dense_ratio_small)
-            if(const auto* ratio=_wgetenv(L"MOFU_MUSE_SPLIT");ratio && *ratio)
+            if(const auto* ratio=env_get(ARG("MOFU_MUSE_SPLIT"));ratio && *ratio)
                 o.dense_ratio_small=numeric_arg<double>(ratio);
     } else if(o.dense_ratio_small) throw std::invalid_argument("--muse-split applies to Muse and generic dense TP2");
     if(o.dense_ratio_small && !valid_split_ratio(*o.dense_ratio_small))
@@ -891,11 +1015,11 @@ static int mofu_main(int argc,wchar_t** argv) try {
         throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, Gemma 26B A4B, NemoChonk or Inkling-2-Mini planning");
     if(vram_limit && (!gemma_moe || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--vram-limit requires Gemma 26B A4B planning");
-    const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(L"MOFU_G4_UBATCH"):
-        deepseek?env_number(L"MOFU_DS_PREFILL"):qwen4exp?env_number(L"MOFU_QFN_PREFILL"):qwen35?env_number(L"MOFU_QWEN35_PREFILL"):
-        gemma_moe?env_number(L"MOFU_G4MOE_UBATCH"):muse?env_number(L"MOFU_MUSE_PREFILL"):
-        nemochonk?env_number(L"MOFU_NC_PREFILL"):generic?env_number(L"MOFU_GENERIC_PREFILL"):
-        inkling?env_number(L"MOFU_INKLING_PREFILL"):std::nullopt;
+    const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(ARG("MOFU_G4_UBATCH")):
+        deepseek?env_number(ARG("MOFU_DS_PREFILL")):qwen4exp?env_number(ARG("MOFU_QFN_PREFILL")):qwen35?env_number(ARG("MOFU_QWEN35_PREFILL")):
+        gemma_moe?env_number(ARG("MOFU_G4MOE_UBATCH")):muse?env_number(ARG("MOFU_MUSE_PREFILL")):
+        nemochonk?env_number(ARG("MOFU_NC_PREFILL")):generic?env_number(ARG("MOFU_GENERIC_PREFILL")):
+        inkling?env_number(ARG("MOFU_INKLING_PREFILL")):std::nullopt;
     if(batch_env && (!*batch_env || *batch_env>4096))
         throw std::invalid_argument("prefill batch environment setting expects 1..4096");
     std::optional<VisionConfig> vision_config;
@@ -921,8 +1045,10 @@ static int mofu_main(int argc,wchar_t** argv) try {
     std::vector<ChatMessage> messages;
     if(serve) tokenizer=Tokenizer::load(w.files.front());
     if(text_mode && !plan_only) {
+#ifdef _WIN32
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCP(CP_UTF8);
+#endif
         (void)Sampler(generation.sampler); // Validate before loading model weights.
         tokenizer=Tokenizer::load(w.files.front());
         if(system) messages.push_back({"system",std::move(*system)});
@@ -956,14 +1082,14 @@ static int mofu_main(int argc,wchar_t** argv) try {
         request.images=o.images;
         if(gemma) {
             // Use the same legacy FFN/vocabulary values the engine accepts when pricing the ranks.
-            const auto override_value=[](const wchar_t* key, unsigned low, unsigned high, unsigned alignment=1) {
+            const auto override_value=[](const ArgChar* key, unsigned low, unsigned high, unsigned alignment=1) {
                 const auto n=env_number(key).value_or(0)/alignment*alignment;
                 return n>=low && n<=high ? static_cast<int>(n) : -1;
             };
-            request.gemma_ff0_blocks=override_value(L"G4_FF0_BLOCKS",1,83);
-            request.gemma_vocab0=override_value(L"G4_VOCAB0",256,262143,256);
-            request.gemma_swa_kv0=override_value(L"G4_SWA_KV0",1,15);
-            request.gemma_glb_kv0=override_value(L"G4_GLB_KV0",1,3);
+            request.gemma_ff0_blocks=override_value(ARG("G4_FF0_BLOCKS"),1,83);
+            request.gemma_vocab0=override_value(ARG("G4_VOCAB0"),256,262143,256);
+            request.gemma_swa_kv0=override_value(ARG("G4_SWA_KV0"),1,15);
+            request.gemma_glb_kv0=override_value(ARG("G4_GLB_KV0"),1,3);
         }
         request.muse_ratio_small=o.dense_ratio_small;
         request.model_hash=provenance.model_hash;
@@ -1313,4 +1439,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
     return 1;
 }
 
+#ifdef _WIN32
 int wmain(int argc,wchar_t** argv) { return rdna4::run_isolated(mofu_main,argc,argv); }
+#else
+int main(int argc,char** argv) { return rdna4::run_isolated(mofu_main,argc,argv); }
+#endif

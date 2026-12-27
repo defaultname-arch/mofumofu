@@ -76,6 +76,19 @@ void host_budget() {
 }
 
 void drafting() {
+    qx::MtpRamp ramp;
+    check(ramp.adjust(0, 5) == 0 && ramp.adjust(5, 5) == 1, "respect a pause and start short");
+    for (int i = 0; i < 4; ++i) ramp.observe(1, 1, false);
+    check(ramp.adjust(3, 5) == 3 && ramp.adjust(0, 5) == 0, "sustained hits release the depth limit");
+    for (int i = 0; i < 20; ++i) ramp.observe(1, 1, false);
+    ramp.observe(1, 0, false);
+    check(ramp.adjust(5, 5) == 5, "one miss after a long streak keeps the depth");
+    ramp.observe(1, 0, false);
+    check(ramp.adjust(5, 5) == 1, "repeated misses shorten drafts");
+    for (int i = 0; i < 3; ++i) ramp.observe(3, 3, false);
+    check(ramp.adjust(3, 5) == 5 && ramp.adjust(0, 5) == 0, "probe longer only on complete matches");
+    ramp.observe(5, 4, false);
+    check(ramp.adjust(3, 5) == 3, "return to the estimate after a partial match");
     qx::DraftDepth good, bad;
     const float sure[] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f}, guess[] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
     for (int i = 0; i < 100; ++i) {

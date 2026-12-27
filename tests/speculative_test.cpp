@@ -651,6 +651,15 @@ void sampled_generation_test(const Tokenizer& tokenizer, const PrefixCacheEnv& e
 } // namespace
 
 static void window_test() {
+    rdna4::detail::FitqBlockPolicy blocks;
+    for (unsigned hit : {3u, 3u, 2u, 3u, 3u}) blocks.observe(hit);
+    REQUIRE(blocks.width() == 4);
+    blocks.observe(3);
+    REQUIRE(blocks.width() == 8);
+    for (unsigned hit : {0u, 4u, 3u}) blocks.observe(hit);
+    REQUIRE(blocks.width() == 8);
+    blocks.observe(2);
+    REQUIRE(blocks.width() == 4);
     using Policy = rdna4::detail::DraftWindow;
     Policy w;
     REQUIRE(!w.wide());

@@ -19,6 +19,10 @@ namespace qx {
 namespace {
 using Id = std::int32_t;
 using Clock = std::chrono::steady_clock;
+bool enabled(const char* name) {
+    const auto* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // Sums of stage times. Prints and starts again after 16 batches of a prompt or 256 steps, and at the change between them.
@@ -91,6 +95,7 @@ public:
         engine_.reset();
         checkpoints_.clear();
         depth_.reset();
+        ramp_ = {};
         images_.clear();
         ledger_.finish_reset();
     }
@@ -114,6 +119,7 @@ public:
         checkpoints_.prune_after(kept);
         ledger_.truncate(kept);
         depth_.rewind();
+        ramp_ = {};
         std::erase_if(images_, [&](const auto& i) { return i.begin >= kept; });
         engine_.set_images(images_);
         return kept;
@@ -243,7 +249,9 @@ private:
         ledger_.begin_write(room);
         auto start = Clock::now();
         // The engine drafts strictly inside the context.
-        const auto depth = std::size_t(std::min<int>(engine_.can_draft() ? depth_.depth() : 0, int(room) - 1));
+        int proposed = engine_.can_draft() ? depth_.depth() : 0;
+        if (ramp_on_) proposed = ramp_.adjust(proposed, DraftDepth::kMost);
+        const auto depth = std::size_t(std::min(proposed, int(room) - 1));
         const std::span drafts(in.data() + 1, depth);
         if (depth) engine_.draft(token, drafts, std::span(probability).first(depth));
         const auto rows = std::size_t(depth_.worth(std::span(probability).first(depth))) + 1;
@@ -254,7 +262,11 @@ private:
         const unsigned accepted = choose(std::span<const Id>(drafts.first(rows - 1)), std::span<const Id>(best).first(rows), next);
         if (rows > 1) engine_.keep(int(accepted) + 1);
         verify_ms_ = ms_since(start);
-        if (depth) depth_.observe(std::span(probability).first(depth), int(accepted), accepted == rows - 1 && accepted < depth && drafts[accepted] == next);
+        if (depth) {
+            const bool next_right = accepted == rows - 1 && accepted < depth && drafts[accepted] == next;
+            depth_.observe(std::span(probability).first(depth), int(accepted), next_right);
+            if (ramp_on_) ramp_.observe(int(depth), int(accepted), next_right);
+        }
         ledger_.commit(std::span<const Id>(in).first(accepted + 1));
         return rdna4::detail::sampled_block(drafts.first(rows - 1), accepted, next);
     }
@@ -267,6 +279,8 @@ private:
     rdna4::StateCheckpointStore checkpoints_;
     std::size_t blob_bytes_ = 0;
     std::vector<rdna4::ImageInput> images_;
+    const bool ramp_on_ = !shared_->blocks && enabled("MOFU_QWEN4_MTP_RAMP");
+    MtpRamp ramp_;
     DraftDepth depth_{shared_->blocks ? DraftDepth::kBlock : DraftDepth::kLayer};
     Stats before_;
     double draft_ms_ = 0, verify_ms_ = 0;

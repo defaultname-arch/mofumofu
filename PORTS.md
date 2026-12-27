@@ -1,4 +1,4 @@
-# Native Integration Record · 0.3.1
+# Native Integration Record · 0.3.2
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
@@ -16,6 +16,41 @@ The build consumes in-tree backends under `backends/` without requiring external
 | NemoChonk-Nano-95B | `backends/nemochonk/` | Production (one GPU `951 PP` / `80 tok/s`, two `1,066 PP` / `73 tok/s`, w/ MTP-1 BF16+Q8_0) | Q8 split-plane dense, GPU0 dense HIP Graphs, 4-token AVX-512/AVX2 MXFP4 + Q8-parity GPU1 peer |
 | DeepSeek-V4.1-Flash | `backends/deepseek41/` | Production (one GPU `320 PP` / `24 tok/s`, two `428 PP` / `26 tok/s`) | MIT, author-owned (`dsv41_engine`, root [LICENSE](LICENSE)); ggml / Unicode notices in `backends/deepseek41/THIRD_PARTY_NOTICES.md` |
 
+### Gemma 4 26B text regeneration (experimental, source builds)
+
+Set `MOFU_G4MOE_SPLIT_LAST=1` before loading the model to run the last prompt
+token through single-row decode, as on a repeated request that reuses all but
+one token. Earlier batches keep their boundaries. This can change the first
+greedy answer, so the default is off. Image batches are untouched. Different
+prefix histories can still change earlier batch boundaries and the output.
+
+### Muse FITQ verification (source builds)
+
+For the t4 target and 5l-kor drafter, try `MOFU_MUSE_DFLASH_BLOCK=4` for chat.
+The block includes the anchor, leaving up to three proposals. The default of
+eight can work better on highly predictable text. Changing proposal length can
+change a sampled answer at the same seed.
+
+`MOFU_MUSE_VERIFY_GRAPH=1` opts into HIP graph replay of the multi-row FITQ
+target verifier. This is separate from the drafter graph. It requires the
+target graph path and no stage profiler. Windows crossing a split boundary
+use eager verification. The option is off by default because short chat tests
+on the RX 9070 XT showed no speedup.
+
+### Adaptive draft lengths (experimental, source builds)
+
+These options are off by default. Set them before starting the server.
+Changing proposals can change sampled text even at the same seed.
+
+- `MOFU_MUSE_FITQ_AUTO=1` starts a FITQ drafter on the Muse FITQ target at
+  four rows. Three full matches switch to eight rows. Two rounds in a row
+  with fewer than four accepted proposals switch back. Leave the DFlash block,
+  confidence and adaptive-window overrides unset.
+- `MOFU_QWEN4_MTP_RAMP=1` limits the built-in Qwen4 MTP layer to one proposal
+  until the first token is consistently correct. Three full matches at depth
+  three or greater allow a probe at maximum depth. The existing confidence
+  check still selects the rows to verify. QFN uses a separate block drafter.
+
 ### Muse DFlash-2 adaptive blocks (experimental, source builds)
 
 Set `MOFU_MUSE_DFLASH_ADAPTIVE=1` before starting a sampled Muse session with `--draft`.
@@ -27,11 +62,14 @@ uses the target distribution, but changing proposals can change fixed-seed text.
 The default is off. Greedy decoding and explicit `MOFU_MUSE_DFLASH_BLOCK` or
 `MOFU_MUSE_DFLASH_CONF` settings keep the original policy.
 
-### Muse sampled verification (source builds)
+### Muse multi-row verification (source builds)
 
-By default Muse processes 5–8 sampled verification rows in one pass over
-each Q4_K matrix. The kernel matches the target GEMV accumulation and reduction
-order. Set `MOFU_MUSE_VERIFY_WIDE=0` to restore the two-pass path.
+By default Muse processes 5–8 verification rows (both greedy and sampled) in
+one pass over each Q4_K matrix, with Q/K/V/gate fused into a single multi-segment
+launch for 2–8 rows and batched softcap+argmax. The kernel matches the target
+GEMV accumulation and reduction order bit for bit. Set `MOFU_MUSE_VERIFY_WIDE=0`
+to restore the two-pass path. With one-pass wide verify active, the default
+DFlash-2 confidence floor is `0.25` (override with `MOFU_MUSE_DFLASH_CONF`).
 This works independently of `MOFU_MUSE_DFLASH_ADAPTIVE`, which remains off by default.
 The fused gate/up kernel uses one output row per wave at M=8. Set
 `MOFU_MUSE_GATEUP_RPW=2` to restore the previous scheduling for that width.

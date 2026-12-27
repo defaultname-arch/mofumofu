@@ -16,14 +16,29 @@
 #include <cstring>
 #include <immintrin.h>
 #include <limits>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#endif
 
 namespace qx {
 Loose::~Loose() {
+#ifdef _WIN32
     for (auto* p : pieces_) VirtualFree(p, 0, MEM_RELEASE);
+#else
+    for (auto* p : pieces_) std::free(p);
+#endif
 }
 std::uint8_t* Loose::take(Bytes bytes) {
+#ifdef _WIN32
     auto* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = nullptr;
+    const std::size_t alloc_bytes = bytes ? std::size_t(bytes) : 4096;
+    if (::posix_memalign(&p, 4096, alloc_bytes) != 0) p = nullptr;
+    else if (bytes) std::memset(p, 0, std::size_t(bytes));
+#endif
     if (p) pieces_.push_back(p);
     return static_cast<std::uint8_t*>(p);
 }

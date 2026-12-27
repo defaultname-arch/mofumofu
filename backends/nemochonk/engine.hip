@@ -52,6 +52,13 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace nc {
@@ -264,6 +271,40 @@ static hipError_t nemo_host_malloc(void** ptr, size_t bytes, unsigned flags = 0,
     } else {
         cap = std::min<size_t>(cap, MiB * 1024);
     }
+#else
+    auto read_meminfo = [](size_t& total, size_t& avail) -> bool {
+        std::ifstream in("/proc/meminfo");
+        if (!in) return false;
+        size_t mem_free = 0, buffers = 0, cached = 0;
+        bool has_avail = false;
+        std::string line;
+        while (std::getline(in, line)) {
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            const std::string_view key(line.data(), colon);
+            size_t pos = colon + 1;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            unsigned long long kib = 0;
+            if (std::sscanf(line.c_str() + pos, "%llu", &kib) != 1) continue;
+            const size_t b = size_t(kib) * 1024u;
+            if (key == "MemTotal") total = b;
+            else if (key == "MemAvailable") { avail = b; has_avail = true; }
+            else if (key == "MemFree") mem_free = b;
+            else if (key == "Buffers") buffers = b;
+            else if (key == "Cached") cached = b;
+        }
+        if (!has_avail) avail = mem_free + buffers + cached;
+        return total > 0;
+    };
+    size_t total_ram = 0, avail_ram = 0;
+    if (read_meminfo(total_ram, avail_ram)) {
+        cap = std::min<size_t>(cap, total_ram / 32);
+        const size_t headroom = std::max<size_t>(4 * MiB * 1024, total_ram / 8);
+        if (optional && (avail_ram <= headroom || bytes > avail_ram - headroom))
+            return hipErrorOutOfMemory;
+    } else {
+        cap = std::min<size_t>(cap, MiB * 1024);
+    }
 #endif
     if (ledger.owned > cap || bytes > cap - ledger.owned) return hipErrorOutOfMemory;
     const auto result = hipHostMalloc(ptr, bytes, flags);
@@ -303,6 +344,8 @@ struct MappedFile {
 #ifdef _WIN32
     HANDLE hfile = INVALID_HANDLE_VALUE;
     HANDLE hmap = nullptr;
+#else
+    int fd = -1;
 #endif
 
     MappedFile() = default;
@@ -312,11 +355,15 @@ struct MappedFile {
     MappedFile(MappedFile && o) noexcept : base(o.base), size(o.size)
 #ifdef _WIN32
         , hfile(o.hfile), hmap(o.hmap)
+#else
+        , fd(o.fd)
 #endif
     {
         o.base = nullptr; o.size = 0;
 #ifdef _WIN32
         o.hfile = INVALID_HANDLE_VALUE; o.hmap = nullptr;
+#else
+        o.fd = -1;
 #endif
     }
 
@@ -335,7 +382,16 @@ struct MappedFile {
         require(view != nullptr, "MapViewOfFile failed: " + p.string());
         base = static_cast<const uint8_t *>(view);
 #else
-        require(false, "POSIX mmap not implemented on Windows build");
+        fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        require(fd >= 0, "failed to open shard: " + p.string());
+        struct stat st{};
+        require(::fstat(fd, &st) == 0 && st.st_size > 0, "empty shard: " + p.string());
+        size = static_cast<size_t>(st.st_size);
+        void * view = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        require(view != MAP_FAILED, "mmap failed: " + p.string());
+        // No MADV_RANDOM: it turns off readahead, and an expert is a contiguous 3.3 MB read. From a cold
+        // page cache that took 4 KiB per fault (load 54 s -> 9.4 s, 2K prompt 66 -> 435 tok/s without it).
+        base = static_cast<const uint8_t *>(view);
 #endif
     }
 
@@ -344,6 +400,9 @@ struct MappedFile {
         if (base) { UnmapViewOfFile(base); base = nullptr; }
         if (hmap) { CloseHandle(hmap); hmap = nullptr; }
         if (hfile != INVALID_HANDLE_VALUE) { CloseHandle(hfile); hfile = INVALID_HANDLE_VALUE; }
+#else
+        if (base) { ::munmap(const_cast<uint8_t *>(base), size); base = nullptr; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
 #endif
         size = 0;
     }
@@ -430,6 +489,20 @@ static void pin_thread_to_packed_cpu(uint32_t packed, uint64_t physical_mask, in
         pn.Group = group;
         pn.Number = static_cast<BYTE>(logical);
         (void)SetThreadIdealProcessorEx(GetCurrentThread(), &pn, nullptr);
+    }
+#elif defined(__linux__)
+    const uint16_t logical = static_cast<uint16_t>(packed & 0xFFFFu);
+    if (pin_mode >= 2 && logical < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(logical, &set);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    } else if (pin_mode == 1 && physical_mask) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; ++i)
+            if (physical_mask & (uint64_t{1} << i)) CPU_SET(i, &set);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
 #else
     (void)packed; (void)physical_mask; (void)pin_mode;
@@ -665,6 +738,33 @@ private:
         if (GlobalMemoryStatusEx(&status)) {
             const size_t reserve = std::max<size_t>(4096 * MiB, status.ullTotalPhys / 8);
             return std::min(status.ullAvailPhys, status.ullAvailPageFile) >= reserve + bytes;
+        }
+#else
+        std::ifstream in("/proc/meminfo");
+        if (in) {
+            size_t total_ram = 0, avail_ram = 0, mem_free = 0, buffers = 0, cached = 0;
+            bool has_avail = false;
+            std::string line;
+            while (std::getline(in, line)) {
+                const auto colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                const std::string_view key(line.data(), colon);
+                size_t pos = colon + 1;
+                while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+                unsigned long long kib = 0;
+                if (std::sscanf(line.c_str() + pos, "%llu", &kib) != 1) continue;
+                const size_t b = size_t(kib) * 1024u;
+                if (key == "MemTotal") total_ram = b;
+                else if (key == "MemAvailable") { avail_ram = b; has_avail = true; }
+                else if (key == "MemFree") mem_free = b;
+                else if (key == "Buffers") buffers = b;
+                else if (key == "Cached") cached = b;
+            }
+            if (!has_avail) avail_ram = mem_free + buffers + cached;
+            if (total_ram) {
+                const size_t reserve = std::max<size_t>(4096 * MiB, total_ram / 8);
+                return avail_ram >= reserve + bytes;
+            }
         }
 #endif
         return false;

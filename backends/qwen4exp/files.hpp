@@ -23,7 +23,11 @@ public:
     std::uint64_t size() const { return size_; }
 
 private:
+#ifdef _WIN32
     void *file_ = nullptr, *mapping_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
     const std::uint8_t* view_ = nullptr;
     std::uint64_t size_ = 0;
 };

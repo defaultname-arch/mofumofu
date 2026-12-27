@@ -2,31 +2,11 @@
 #include <rdna4/runtime/decoder_desc.hpp>
 #include <algorithm>
 #include <stdexcept>
-#include <thread>
-#ifdef __linux__
-#include <sys/sysinfo.h>
-#endif
 
 namespace rdna4 {
 std::int32_t Session::decode_greedy(std::int32_t) {
     throw std::logic_error("this session requires full-vocabulary logits storage");
 }
-
-#ifndef _WIN32
-HardwareProfile hardware() {
-    HardwareProfile p{};
-    p.cpu=detect_cpu();
-    p.threads=std::thread::hardware_concurrency();
-#ifdef __linux__
-    struct sysinfo mem{};
-    if(sysinfo(&mem)==0) {
-        p.total_ram=Bytes(mem.totalram)*mem.mem_unit;
-        p.available_ram=Bytes(mem.freeram)*mem.mem_unit;
-    }
-#endif
-    return p;
-}
-#endif
 
 std::string_view identify(const ModelSpec& m) {
     auto matches=[&](std::string_view arch,unsigned layers,unsigned hidden,

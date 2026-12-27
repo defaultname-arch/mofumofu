@@ -91,6 +91,7 @@ void topology_fixture() {
     const auto missing_cache=detail::parse_windows_topology(core_data,std::span(cache_data).first(cache_data.size()-1));
     REQUIRE(missing_cache.l3_domains==0 && missing_cache.cores[3].l3_domain==255);
 }
+#endif
 
 void calibration_v3_fixture(const fs::path& dir) {
     HardwareProfile host{};
@@ -198,7 +199,6 @@ void calibration_v3_fixture(const fs::path& dir) {
     REQUIRE(model_fingerprint(model)!=hash);
     fs::remove(artifact);
 }
-#endif
 
 int main() try {
     unsigned char q8[34]={0,0x3c,0x80,0x7f};
@@ -220,8 +220,8 @@ int main() try {
     REQUIRE(fs::create_directory(dir));
 #ifdef _WIN32
     topology_fixture();
-    calibration_v3_fixture(dir);
 #endif
+    calibration_v3_fixture(dir);
     signed char a[4096],b[4096];
     int ref=0;
     for(int i=0;i<4096;++i) {

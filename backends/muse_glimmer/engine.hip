@@ -603,7 +603,7 @@ public:
         // the unfused 256-token chunks needed (14.61 GiB weights + KV + scratch inside 15.4 GiB WDDM).
         if (n_ranks == 1) max_batch_ = std::min(max_batch_, single_gpu_batch_cap());
         // Verify rows of the decode-kernel path: 4 (lookup drafts, unchanged buffers) or 8 with the DFlash-2 drafter.
-        rows_cap_ = model_->dfl ? static_cast<uint32_t>(dfl::kVerifyRowsMax) : 4u;
+        rows_cap_ = std::min<uint32_t>(max_batch_, model_->dfl ? static_cast<uint32_t>(dfl::kVerifyRowsMax) : 4u);
 
         for (int r = 0; r < n_ranks; ++r) {
             auto & rs = rs_[r];
@@ -670,7 +670,7 @@ public:
             rs.pos_dev.alloc(rs.dev, M * sizeof(int32_t));
             rs.step_dev.alloc(rs.dev, kStepHdr + row_b);
             hip_require(rdna4::runtime::clear_device(rs.step_dev.ptr, kStepHdr + row_b), "zero step args");
-            rs.argmax_scratch.alloc(rs.dev, sizeof(ArgmaxScratch));
+            rs.argmax_scratch.alloc(rs.dev, R * sizeof(ArgmaxScratch));
             rs.dec_out.alloc(rs.dev, R * sizeof(rdna4::runtime::SingleTransferDecodeOut));
 
             hip_require(hipHostMalloc(reinterpret_cast<void **>(&rs.h_tok_rows), M * row_b), "host tok rows");
@@ -1714,9 +1714,9 @@ private:
             auto * ffn_q8 = static_cast<g4::block_q8_1 *>(rs.ffn_q8_buf.ptr);
             const auto * pos_dev = static_cast<const int32_t *>(rs.pos_dev.ptr);
             float * taps = tap_m0 >= 0 ? dfl_taps(r) : nullptr;
-            // DFlash GEMV specializes 1..8 rows. Avoid rereading the matrix in 4-row
-            // chunks on sampled verifies; do not change prompt or greedy kernels.
-            const bool wide = want_logits && verify_wide_ && M > 4 && M <= 8;
+            // DFlash GEMV specializes 1..8 rows with bitwise identical rounding and reduction order to g4::launch_gemv_q8_1_fast.
+            // Avoid rereading Q4_K weight matrices in 4-row chunks for both greedy and sampled verifies.
+            const bool wide = verify_wide_ && M > 4 && M <= 8;
             auto gemv = [&](const void * W, const g4::block_q8_1 * X, float * Y, int32_t N, int32_t K) {
                 if (wide) return launch_verify_gemv_q4k(s, W, X, Y, M, N, K);
                 for (int32_t m0 = 0; m0 < M; m0 += 4) {
@@ -1726,10 +1726,16 @@ private:
                 }
                 return true;
             };
-            auto gemv_qkv = [&](const LayerWeights & lw, int32_t q_dim, int32_t kv_dim, int32_t dim) {
-                if (wide)
-                    return gemv(lw.wq, xq8, q, q_dim, dim) && gemv(lw.wk, xq8, k, kv_dim, dim) &&
-                           gemv(lw.wv, xq8, v, kv_dim, dim);
+            auto gemv_qkvg = [&](const LayerWeights & lw, int32_t q_dim, int32_t kv_dim, int32_t dim) {
+                if (verify_wide_ && M >= 2 && M <= 8) {
+                    const Q4KGemvSeg segs[4] = {
+                        {lw.wq, q, q_dim},
+                        {lw.wk, k, kv_dim},
+                        {lw.wv, v, kv_dim},
+                        {lw.wgate, g, q_dim},
+                    };
+                    if (launch_verify_gemv_q4k_multi(s, segs, 4, xq8, M, dim)) return true;
+                }
                 for (int32_t m0 = 0; m0 < M; m0 += 4) {
                     const int32_t mc = std::min<int32_t>(4, M - m0);
                     if (!g4::launch_gemv_multi_q8_1_fast(s, g4::GGMLType::Q4_K,
@@ -1738,7 +1744,7 @@ private:
                                                          lw.wv, kv_dim, v + static_cast<size_t>(m0) * kv_dim,
                                                          xq8 + static_cast<size_t>(m0) * (dim / 32), mc, dim)) return false;
                 }
-                return true;
+                return gemv(lw.wgate, xq8, g, q_dim, dim);
             };
 
             hip_require(hipSetDevice(rs.dev), "set device");
@@ -1788,7 +1794,7 @@ private:
                 const bool is_swa = cfg.is_swa_layer(il);
                 const int32_t cap = cfg.kv_cap(il, static_cast<int32_t>(context_), static_cast<int32_t>(max_batch_));
 
-                require(gemv_qkv(lw, q_dim, kv_dim, dim) && gemv(lw.wgate, xq8, g, q_dim, dim),
+                require(gemv_qkvg(lw, q_dim, kv_dim, dim),
                         "verify QKV GEMV unavailable");
                 mark(prof::kAttnNormQkv);
 
@@ -1825,16 +1831,14 @@ private:
                 if (!fused) mark(il + 1 < cfg.n_layers ? prof::kAttnNormQkv : prof::kLmHead);
             }
 
-            // LM head for all rows in one weight pass (two for M > 4 without wide GEMV), then per-row softcap + argmax into dec_out[m].
+            // LM head for all rows in one weight pass (two for M > 4 without wide GEMV), then batched softcap + argmax into dec_out[0..M).
             auto * logits = static_cast<float *>(rs.logits_buf.ptr);
             auto * outs = static_cast<rdna4::runtime::SingleTransferDecodeOut *>(rs.dec_out.ptr);
             require(gemv(rw.output, xq8, logits, sh.vocab_count, dim), "verify LM-head GEMV unavailable");
-            for (int32_t m = 0; m < M; ++m) {
-                launch_scale_softcap_argmax(
-                    s, logits + static_cast<size_t>(m) * sh.vocab_count, sh.vocab_count, sh.vocab_start,
-                    cfg.logit_scale, cfg.final_logit_softcap,
-                    static_cast<ArgmaxScratch *>(rs.argmax_scratch.ptr), outs + m);
-            }
+            launch_scale_softcap_argmax_rows(
+                s, logits, sh.vocab_count, sh.vocab_start,
+                cfg.logit_scale, cfg.final_logit_softcap,
+                static_cast<ArgmaxScratch *>(rs.argmax_scratch.ptr), outs, M);
             hip_require(rdna4::runtime::copy_pinned(rs.h_out, outs, static_cast<size_t>(M) * sizeof(rdna4::runtime::SingleTransferDecodeOut),
                                        hipMemcpyDeviceToHost, s), "copy verify outs");
             if (want_logits) {   // sampled rounds: the argmax launches above left scaled, soft-capped logits
@@ -1886,6 +1890,11 @@ private:
         auto d = std::make_unique<DflSession>();
         try {
             d->opt = dfl::DflashOptions::from_env(c);
+            if (const char * e = std::getenv("MOFU_MUSE_DFLASH_CONF"); (!e || !*e) && verify_wide_) {
+                // With 1-pass M=5..8 verify active, deeper windows do not reread Q4_K weights, so 0.25
+                // wins across prose, code, and sampled chat (explicit MOFU_MUSE_DFLASH_CONF overrides).
+                d->opt.conf = 0.25;
+            }
         } catch (const std::invalid_argument & e) {
             throw std::runtime_error(std::string("Muse-Glimmer: ") + e.what());
         }
@@ -1991,7 +2000,10 @@ private:
                 launch_dfl_rms_norm(s, cx, dm.enc_norm, nullptr, cx_q8, nullptr, mc, H, c.eps);
                 for (int l = 0; l < c.n_layers; ++l) {
                     const auto & L = dm.layers[static_cast<size_t>(l)];
-                    require(launch_dfl_gemv_q4k(s, L.wk, cx_q8, ck, mc, kvd, H) && launch_dfl_gemv_q4k(s, L.wv, cx_q8, cv, mc, kvd, H),
+                    const Q4KGemvSeg kv_segs[2] = {{L.wk, ck, kvd}, {L.wv, cv, kvd}};
+                    require(launch_dfl_gemv_q4k_multi(s, kv_segs, 2, cx_q8, mc, H) ||
+                                (launch_dfl_gemv_q4k(s, L.wk, cx_q8, ck, mc, kvd, H) &&
+                                 launch_dfl_gemv_q4k(s, L.wv, cx_q8, cv, mc, kvd, H)),
                             "DFlash-2 context K/V GEMV rejected");
                     launch_dfl_ctx_kv_ring(s, ck, cv, L.k_norm, d.ring_k(l, c), d.ring_v(l, c), mc, c.n_head_kv, dfl::kRingSlots, p,
                                            c.rope_base, c.eps);
@@ -2051,8 +2063,11 @@ private:
             launch_dfl_rms_norm(s, h, L.attn_norm, xn, nullptr, nullptr, B, H, c.eps);
             require(launch_dfl_gemv_bf16(s, L.attn_conv_proj, xn, dyn, B, cpr, H), "DFlash-2 conv_proj GEMV rejected");
             launch_dfl_conv(s, xn, dyn, cpr, L.attn_conv_base, 0, nullptr, nullptr, xc_q8, B, H, c.conv_group);
-            require(launch_dfl_gemv_q4k(s, L.wq, xc_q8, q, B, qd, H) && launch_dfl_gemv_q4k(s, L.wk, xc_q8, k, B, kvd, H) &&
-                        launch_dfl_gemv_q4k(s, L.wv, xc_q8, v, B, kvd, H),
+            const Q4KGemvSeg qkv_segs[3] = {{L.wq, q, qd}, {L.wk, k, kvd}, {L.wv, v, kvd}};
+            require(launch_dfl_gemv_q4k_multi(s, qkv_segs, 3, xc_q8, B, H) ||
+                        (launch_dfl_gemv_q4k(s, L.wq, xc_q8, q, B, qd, H) &&
+                         launch_dfl_gemv_q4k(s, L.wk, xc_q8, k, B, kvd, H) &&
+                         launch_dfl_gemv_q4k(s, L.wv, xc_q8, v, B, kvd, H)),
                     "DFlash-2 q/k/v GEMV rejected");
             launch_dfl_head_norm_rope(s, q, L.q_norm, qn, B, c.n_head, 0, c.rope_base, c.eps, args);
             launch_dfl_head_norm_rope(s, k, L.k_norm, kn, B, c.n_head_kv, 0, c.rope_base, c.eps, args);

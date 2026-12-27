@@ -26,6 +26,17 @@ constexpr Bytes driver_margin = 256 * MiB;
 
 Bytes remaining(Bytes capacity, Bytes used) { return capacity > used ? capacity - used : 0; }
 
+// RAM a GPU may map when the OS does not say. Windows without a WDDM figure: half of it. Linux counts pinned
+// host memory (hipHostMalloc and hipHostRegister alike, not GTT) against the KFD system limit of 15/16 of
+// the RAM or more; the host reserve below the plans still applies.
+Bytes default_mappable(Bytes ram) {
+#ifdef _WIN32
+    return ram / 2;
+#else
+    return ram - ram / 16;
+#endif
+}
+
 bool supports(const CpuCaps& c, CpuIsa isa) {
     switch (isa) {
         case CpuIsa::Avx512:
@@ -476,9 +487,9 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     const auto free = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
     const auto available = remaining(free, h.total_ram - ram);
     const Bytes reserve = std::max(4 * GiB, ram / 16), fixed = embedding + 512 * MiB;
-    // What Windows lets the GPU map: about 80% of the RAM on current versions, half of it on others.
+    // What Windows lets the GPU map: about 80% of the RAM on current versions, half of it on others. Linux: see default_mappable.
     const auto shared = gpu.wddm_shared_known && h.total_ram
-                            ? Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram)) : ram / 2;
+                            ? Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram)) : default_mappable(ram);
     const auto host = remaining(available, reserve + fixed);
     const auto pinned = std::min({experts, host, remaining(shared, 1536 * MiB + fixed)});
     if (pinned < std::min(experts, 2 * GiB)) return refuse("At least 2 GiB of RAM have to be free for experts.");
@@ -730,7 +741,7 @@ void plan_qwen35(PlacementPlan& out, const WeightIndex& w, const HardwareProfile
     }
     if (const auto cold = remaining(n.experts, layout.resident)) {
         // Windows limits what a GPU may map: about 80% of the RAM on current versions, half of it on others.
-        Bytes shared = ram / 2;
+        Bytes shared = default_mappable(ram);
         for (std::size_t g = 0; g < p.ranks.size(); ++g)
             if (const auto& gpu = *devices[g]; gpu.wddm_shared_known && h.total_ram) {
                 const auto mappable = Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram));

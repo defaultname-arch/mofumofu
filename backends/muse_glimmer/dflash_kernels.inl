@@ -257,6 +257,181 @@ bool launch_dfl_gemv_q4k(hipStream_t stream, const void * W, const block_q8_1 * 
     return true;
 }
 
+// Multi-segment multi-row Q4_K x Q8_1 GEMV (up to 4 segments sharing X in ONE launch: target Q|K|V|gate or
+// drafter Q|K|V or context K|V). Each segment's N must be a multiple of RPW so every wave stays inside one
+// segment with zero divergence and bitwise identical arithmetic to separate launches.
+struct Q4KGemvSegsDev {
+    static constexpr int32_t kMax = 4;
+    const block_q4_K * W[kMax];
+    float * Y[kMax];
+    int32_t N[kMax];
+    int32_t off[kMax];
+    int32_t total_n;
+    int32_t n_segs;
+};
+
+template <int MR, int RPW, bool EXACT, bool VERIFY>
+__global__ __launch_bounds__(256) void k_dfl_gemv_q4k_multi(Q4KGemvSegsDev segs, const block_q8_1 * __restrict__ X,
+                                                            int32_t M, int32_t K) {
+    const int rows = EXACT ? MR : M;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g_n0 = (blockIdx.x * 8 + wid) * RPW;
+    if (g_n0 >= segs.total_n) return;
+    int s = 0;
+    #pragma unroll
+    for (int i = 1; i < Q4KGemvSegsDev::kMax; ++i) {
+        if (i < segs.n_segs && g_n0 >= segs.off[i]) s = i;
+    }
+    const block_q4_K * W = segs.W[s];
+    float * Y = segs.Y[s];
+    const int32_t N = segs.N[s];
+    const int n0 = g_n0 - segs.off[s];
+    const int nb_k = K >> 8, nb_x = K >> 5;
+    const block_q4_K * row_w[RPW];
+    #pragma unroll
+    for (int j = 0; j < RPW; ++j) row_w[j] = W + static_cast<size_t>(min(n0 + j, N - 1)) * nb_k;
+    float acc[RPW][MR];
+    #pragma unroll
+    for (int j = 0; j < RPW; ++j) {
+        #pragma unroll
+        for (int m = 0; m < MR; ++m) acc[j][m] = 0.0f;
+    }
+    const int blk_in_wave = lane >> 2, chunk = lane & 3;
+    for (int ib = blk_in_wave; ib < nb_k; ib += 8) {
+        float d1[RPW], dm1[RPW], d2[RPW], dm2[RPW];
+        uint32_t w8[RPW][8];
+        #pragma unroll
+        for (int j = 0; j < RPW; ++j) {
+            const block_q4_K & b = row_w[j][ib];
+            const uint4 v0 = load_u128_unaligned(b.qs + chunk * 32 + 0);
+            const uint4 v1 = load_u128_unaligned(b.qs + chunk * 32 + 16);
+            w8[j][0] = v0.x; w8[j][1] = v0.y; w8[j][2] = v0.z; w8[j][3] = v0.w;
+            w8[j][4] = v1.x; w8[j][5] = v1.y; w8[j][6] = v1.z; w8[j][7] = v1.w;
+            const float d = fp16_to_fp32(b.d), dmin = fp16_to_fp32(b.dmin);
+            uint8_t sc0, m0, sc1, m1;
+            get_scale_min_k4(chunk * 2 + 0, b.scales, sc0, m0);
+            get_scale_min_k4(chunk * 2 + 1, b.scales, sc1, m1);
+            d1[j] = d * static_cast<float>(sc0); dm1[j] = dmin * static_cast<float>(m0);
+            d2[j] = d * static_cast<float>(sc1); dm2[j] = dmin * static_cast<float>(m1);
+        }
+        const int xb0 = ib * 8 + chunk * 2, xb1 = xb0 + 1;
+        #pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (!EXACT && m >= rows) continue;
+            const block_q8_1 & x0 = X[static_cast<size_t>(m) * nb_x + xb0];
+            const block_q8_1 & x1 = X[static_cast<size_t>(m) * nb_x + xb1];
+            const uint4 a0 = load_u128_unaligned(x0.qs + 0), b0 = load_u128_unaligned(x0.qs + 16);
+            const uint4 a1 = load_u128_unaligned(x1.qs + 0), b1 = load_u128_unaligned(x1.qs + 16);
+            const int32_t x0a[8] = {static_cast<int32_t>(a0.x), static_cast<int32_t>(a0.y), static_cast<int32_t>(a0.z), static_cast<int32_t>(a0.w),
+                                    static_cast<int32_t>(b0.x), static_cast<int32_t>(b0.y), static_cast<int32_t>(b0.z), static_cast<int32_t>(b0.w)};
+            const int32_t x1a[8] = {static_cast<int32_t>(a1.x), static_cast<int32_t>(a1.y), static_cast<int32_t>(a1.z), static_cast<int32_t>(a1.w),
+                                    static_cast<int32_t>(b1.x), static_cast<int32_t>(b1.y), static_cast<int32_t>(b1.z), static_cast<int32_t>(b1.w)};
+            const float x0d = x0.d, x0s = x0.s, x1d = x1.d, x1s = x1.s;
+            #pragma unroll
+            for (int j = 0; j < RPW; ++j) {
+                int dot0 = 0, dot1 = 0;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    dot0 = sdot4_i32(static_cast<int32_t>(w8[j][k] & 0x0F0F0F0Fu), x0a[k], dot0);
+                    dot1 = sdot4_i32(static_cast<int32_t>((w8[j][k] >> 4) & 0x0F0F0F0Fu), x1a[k], dot1);
+                }
+                if constexpr (VERIFY) {
+                    #pragma clang fp reassociate(off) contract(off)
+                    const float right = __builtin_fmaf(d2[j] * x1d, float(dot1), -dm2[j] * x1s);
+                    acc[j][m] += __builtin_fmaf(d1[j] * x0d, float(dot0), right - dm1[j] * x0s);
+                } else acc[j][m] += (d1[j] * x0d * static_cast<float>(dot0) - dm1[j] * x0s) + (d2[j] * x1d * static_cast<float>(dot1) - dm2[j] * x1s);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < RPW; ++j) {
+        #pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (!EXACT && m >= rows) continue;
+            float a = acc[j][m];
+            if constexpr (VERIFY) {
+                #pragma unroll
+                for (int delta = 1; delta <= 16; delta *= 2) a += __shfl_xor(a, delta, 32);
+            } else a = warp_sum32(a);
+            if (lane == 0 && n0 + j < N) Y[static_cast<size_t>(m) * N + n0 + j] = a;
+        }
+    }
+}
+
+template <int MR, bool EXACT, bool VERIFY = false>
+static void launch_dfl_gemv_q4k_multi_mr(hipStream_t stream, int rpw, const Q4KGemvSegsDev & segs,
+                                         const block_q8_1 * X, int32_t M, int32_t K) {
+    const dim3 block(256);
+    const int32_t N = segs.total_n;
+    if constexpr (MR <= 8) {
+        if (rpw == 4) { k_dfl_gemv_q4k_multi<MR, 4, EXACT, VERIFY><<<dim3((N + 31) / 32), block, 0, stream>>>(segs, X, M, K); return; }
+    }
+    if (rpw >= 2) { k_dfl_gemv_q4k_multi<MR, 2, EXACT, VERIFY><<<dim3((N + 15) / 16), block, 0, stream>>>(segs, X, M, K); return; }
+    k_dfl_gemv_q4k_multi<MR, 1, EXACT, VERIFY><<<dim3((N + 7) / 8), block, 0, stream>>>(segs, X, M, K);
+}
+
+static bool pack_gemv_segs(const Q4KGemvSeg * segs, int32_t n_segs, int32_t M, Q4KGemvSegsDev & dev, int & rpw) {
+    if (!segs || n_segs <= 0 || n_segs > Q4KGemvSegsDev::kMax) return false;
+    dev = {};
+    dev.n_segs = n_segs;
+    int32_t total = 0;
+    for (int i = 0; i < n_segs; ++i) {
+        if (!segs[i].W || !segs[i].Y || segs[i].N <= 0) return false;
+        dev.W[i] = static_cast<const block_q4_K *>(segs[i].W);
+        dev.Y[i] = segs[i].Y;
+        dev.N[i] = segs[i].N;
+        dev.off[i] = total;
+        total += segs[i].N;
+    }
+    dev.total_n = total;
+    rpw = dfl_gemv_rpw(M, total);
+    while (rpw > 1) {
+        bool aligned = true;
+        for (int i = 0; i < n_segs; ++i) if ((segs[i].N % rpw) != 0) aligned = false;
+        if (aligned) break;
+        rpw >>= 1;
+    }
+    return true;
+}
+
+bool launch_verify_gemv_q4k_multi(hipStream_t stream, const Q4KGemvSeg * segs, int32_t n_segs,
+                                  const block_q8_1 * X, int32_t M, int32_t K) {
+    if (M < 2 || M > 8 || K <= 0 || (K & 255)) return false;
+    Q4KGemvSegsDev dev;
+    int rpw = 1;
+    if (!pack_gemv_segs(segs, n_segs, M, dev, rpw)) return false;
+    switch (M) {
+        case 2: launch_dfl_gemv_q4k_multi_mr<2, true, true>(stream, rpw, dev, X, M, K); break;
+        case 3: launch_dfl_gemv_q4k_multi_mr<3, true, true>(stream, rpw, dev, X, M, K); break;
+        case 4: launch_dfl_gemv_q4k_multi_mr<4, true, true>(stream, rpw, dev, X, M, K); break;
+        case 5: launch_dfl_gemv_q4k_multi_mr<5, true, true>(stream, rpw, dev, X, M, K); break;
+        case 6: launch_dfl_gemv_q4k_multi_mr<6, true, true>(stream, rpw, dev, X, M, K); break;
+        case 7: launch_dfl_gemv_q4k_multi_mr<7, true, true>(stream, rpw, dev, X, M, K); break;
+        case 8: launch_dfl_gemv_q4k_multi_mr<8, true, true>(stream, rpw, dev, X, M, K); break;
+    }
+    return true;
+}
+
+bool launch_dfl_gemv_q4k_multi(hipStream_t stream, const Q4KGemvSeg * segs, int32_t n_segs,
+                               const block_q8_1 * X, int32_t M, int32_t K) {
+    if (M <= 0 || M > 16 || K <= 0 || (K & 255)) return false;
+    Q4KGemvSegsDev dev;
+    int rpw = 1;
+    if (!pack_gemv_segs(segs, n_segs, M, dev, rpw)) return false;
+    switch (M) {
+        case 1: launch_dfl_gemv_q4k_multi_mr<1, true>(stream, rpw, dev, X, M, K); break;
+        case 2: launch_dfl_gemv_q4k_multi_mr<2, true>(stream, rpw, dev, X, M, K); break;
+        case 3: launch_dfl_gemv_q4k_multi_mr<3, true>(stream, rpw, dev, X, M, K); break;
+        case 4: launch_dfl_gemv_q4k_multi_mr<4, true>(stream, rpw, dev, X, M, K); break;
+        case 5: launch_dfl_gemv_q4k_multi_mr<5, true>(stream, rpw, dev, X, M, K); break;
+        case 6: launch_dfl_gemv_q4k_multi_mr<6, true>(stream, rpw, dev, X, M, K); break;
+        case 7: launch_dfl_gemv_q4k_multi_mr<7, true>(stream, rpw, dev, X, M, K); break;
+        case 8: launch_dfl_gemv_q4k_multi_mr<8, true>(stream, rpw, dev, X, M, K); break;
+        default: launch_dfl_gemv_q4k_multi_mr<16, false>(stream, rpw, dev, X, M, K); break;
+    }
+    return true;
+}
+
 // ---- multi-row BF16 GEMV: one wave per output row, 8 bf16 per lane per step of 256.
 template <int MR>
 __global__ __launch_bounds__(256) void k_dfl_gemv_bf16(const uint16_t * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y,

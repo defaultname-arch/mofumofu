@@ -2,7 +2,7 @@
 #include "calibration.hpp"
 #include <stdexcept>
 
-#if defined(__clang__) && defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64))
 #define RDNA4_DOT_SIMD 1
 #include <immintrin.h>
 #include <rdna4/cpu.hpp>
