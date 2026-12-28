@@ -9,6 +9,7 @@
 namespace g4moe::gpu {
 namespace {
 using g4::block_q4_0;
+using g4::block_q8_0;
 
 constexpr int kWave = 32;
 
@@ -91,6 +92,28 @@ struct Q4Block {
 
 __device__ __forceinline__ Q4Block load_w(const block_q4_0& w) {
     return {g4::fp16_to_fp32(w.d), load_u128(w.qs)};
+}
+
+struct Q8Block {
+    float d;
+    int32_t q[8];
+};
+
+__device__ __forceinline__ Q8Block load_w8(const block_q8_0& w) {
+    Q8Block r;
+    r.d = g4::fp16_to_fp32(w.d);
+    const uint4 a = load_u128(w.qs), b = load_u128(w.qs + 16);
+    r.q[0] = (int32_t)a.x; r.q[1] = (int32_t)a.y; r.q[2] = (int32_t)a.z; r.q[3] = (int32_t)a.w;
+    r.q[4] = (int32_t)b.x; r.q[5] = (int32_t)b.y; r.q[6] = (int32_t)b.z; r.q[7] = (int32_t)b.w;
+    return r;
+}
+
+__device__ __forceinline__ float q8_0_fma(const Q8Block& w, const XBlock& x, float acc) {
+#pragma clang fp reassociate(off) contract(off)
+    int dot = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) dot = sdot4(w.q[k], x.q[k], dot);
+    return __builtin_fmaf(w.d * x.d, (float)dot, acc);
 }
 
 __device__ __forceinline__ float q4_0_scaled_dot(const Q4Block& w, const XBlock& x) {
@@ -999,7 +1022,7 @@ constexpr int kUpRow = 2816 / kQK * int(sizeof(block_q4_0)), kDownRow = kExpertF
 constexpr std::size_t kUpAt = std::size_t(kExpertFf) * kUpRow, kDownAt = 2 * kUpAt;                              // In a record.
 
 // Register limits: more would let fewer workgroups run at a time, less would spill.
-template <class Step>
+template <class Step, bool SharedQ8 = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_moe_step(Step s, MoeParts* at, int F, float eps) {
 #pragma clang fp reassociate(off) contract(off)
     constexpr bool Cached = kCached<Step>;
@@ -1047,6 +1070,44 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
     const int ffns = F / 32;
     if (g < ffns + Top * kGate) { // Gate and up of the shared FFN, then of the experts.
         const bool shared = g < ffns;
+        if constexpr (SharedQ8) {
+            if (shared && (s.gate_q8 || s.up_q8)) {
+                const int row = g * 32 + wid * 4;
+                wait_for(&at->prep, 1);
+                const auto* gate4 = static_cast<const block_q4_0*>(s.gate) + size_t(row) * NB;
+                const auto* up4 = static_cast<const block_q4_0*>(s.up) + size_t(row) * NB;
+                const auto* gate8 = static_cast<const block_q8_0*>(s.gate) + size_t(row) * NB;
+                const auto* up8 = static_cast<const block_q8_0*>(s.up) + size_t(row) * NB;
+                float ag[4] = {}, au[4] = {};
+#pragma unroll
+                for (int t = 0; t < Turns; ++t) {
+                    const int i = t * kWave + lane;
+                    if (i >= NB) break;
+                    const XBlock x = load_x(s.q8f[i]);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        if (s.gate_q8) ag[r] = q8_0_fma(load_w8(gate8[r * NB + i]), x, ag[r]);
+                        else {
+                            const Q4Block wb = load_w(gate4[r * NB + i]);
+                            ag[r] = __builtin_fmaf(wb.d, q4_0_scaled_dot(wb, x), ag[r]);
+                        }
+                        if (s.up_q8) au[r] = q8_0_fma(load_w8(up8[r * NB + i]), x, au[r]);
+                        else {
+                            const Q4Block wb = load_w(up4[r * NB + i]);
+                            au[r] = __builtin_fmaf(wb.d, q4_0_scaled_dot(wb, x), au[r]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float a = dense_sum(ag[r]), b = dense_sum(au[r]);
+                    if (!lane) lds.act[wid * 4 + r] = dense_geglu(a, b);
+                }
+                __syncthreads();
+                if (!wid) store_q8_1<true>(lds.act[lane], s.q8m[g]);
+                return done(&at->ffn);
+            }
+        }
         const block_q4_0 *gate, *up;
         int row = g * 32 + wid * 4;
         block_q8_1* to = s.q8m + g;
@@ -1107,6 +1168,23 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
     g -= ffns + Top * kGate;
     if (g < kOut) { // The shared FFN again, while the last experts finish.
         const int row = g * 8 + wid;
+        if constexpr (SharedQ8) {
+            if (s.down_q8) {
+                const auto* wrow = static_cast<const block_q8_0*>(s.down) + size_t(row) * nbf;
+                const Q8Block w0 = load_w8(wrow[min(lane, nbf - 1)]);
+                wait_for(&at->ffn, ffns);
+                float acc = 0;
+                if (lane < nbf) acc = q8_0_fma(w0, load_x(s.q8m[lane]), acc);
+#pragma unroll
+                for (int t = 1; t < 3; ++t) {
+                    const int i = t * kWave + lane;
+                    if (i < nbf) acc = q8_0_fma(load_w8(wrow[i]), load_x(s.q8m[i]), acc);
+                }
+                acc = dense_sum(acc);
+                if (!lane) s.mlp[row] = acc;
+                return done(&at->out);
+            }
+        }
         Q4Block w[3];
 #pragma unroll
         for (int t = 0; t < 3; ++t) w[t] = load_w(static_cast<const block_q4_0*>(s.down)[size_t(row) * nbf + min(t * kWave + lane, nbf - 1)]);
@@ -1272,8 +1350,59 @@ __device__ __forceinline__ void expert_rows(const Step& s, const MoeParts* at, c
     if (wid < R) store_q8_1(act[wid][threadIdx.x & 31], s.act[group.routes[wid] * (kExpertFf / kQK) + part]);
 }
 
+template <int R>
+__device__ __forceinline__ void gate_up_rows_mixed(const void* gate, bool gate_q8, const void* up, bool up_q8,
+                                                   size_t row0, const block_q8_1* const (&from)[R], float (*act)[32]) {
+#pragma clang fp reassociate(off) contract(off)
+    constexpr int NB = 2816 / kQK, Rows = R <= 2 ? 4 : 2;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const auto* gate4 = static_cast<const block_q4_0*>(gate) + row0 * NB;
+    const auto* up4 = static_cast<const block_q4_0*>(up) + row0 * NB;
+    const auto* gate8 = static_cast<const block_q8_0*>(gate) + row0 * NB;
+    const auto* up8 = static_cast<const block_q8_0*>(up) + row0 * NB;
+#pragma clang loop unroll(disable)
+    for (int first = 0; first < 4; first += Rows) {
+        float ag[Rows][R] = {}, au[Rows][R] = {};
+#pragma clang loop unroll(disable)
+        for (int i = lane; i < NB; i += kWave) {
+            XBlock x[R];
+#pragma unroll
+            for (int m = 0; m < R; ++m) x[m] = load_x(from[m][i]);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                if (gate_q8) {
+                    const Q8Block wb = load_w8(gate8[(first + r) * NB + i]);
+#pragma unroll
+                    for (int m = 0; m < R; ++m) ag[r][m] = q8_0_fma(wb, x[m], ag[r][m]);
+                } else {
+                    const Q4Block wb = load_w(gate4[(first + r) * NB + i]);
+#pragma unroll
+                    for (int m = 0; m < R; ++m) ag[r][m] = __builtin_fmaf(wb.d, q4_0_scaled_dot(wb, x[m]), ag[r][m]);
+                }
+                if (up_q8) {
+                    const Q8Block wb = load_w8(up8[(first + r) * NB + i]);
+#pragma unroll
+                    for (int m = 0; m < R; ++m) au[r][m] = q8_0_fma(wb, x[m], au[r][m]);
+                } else {
+                    const Q4Block wb = load_w(up4[(first + r) * NB + i]);
+#pragma unroll
+                    for (int m = 0; m < R; ++m) au[r][m] = __builtin_fmaf(wb.d, q4_0_scaled_dot(wb, x[m]), au[r][m]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+            for (int m = 0; m < R; ++m) {
+                const float a = dense_sum(ag[r][m]), b = dense_sum(au[r][m]);
+                if (!lane) act[m][wid * 4 + first + r] = dense_geglu(a, b);
+            }
+    }
+    __syncthreads();
+}
+
 // k_moe_step for M tokens. An expert that several of them use is read once.
-template <int M, class Step>
+template <int M, class Step, bool SharedQ8 = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_moe_rows(Step s, MoeParts* at, int F, float eps) {
 #pragma clang fp reassociate(off) contract(off)
     constexpr bool Cached = kCached<Step>;
@@ -1300,12 +1429,18 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
     }
     g -= kRouters;
     if (g < ffns) {
-        const size_t row = size_t(g * 32 + wid * 4) * NB;
+        const size_t row0 = size_t(g * 32 + wid * 4);
+        const size_t row = row0 * NB;
         wait_for(&at->prep, M);
         const block_q8_1* from[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) from[m] = s.q8f + m * NB;
-        gate_up_rows<M, true>(static_cast<const block_q4_0*>(s.gate) + row, static_cast<const block_q4_0*>(s.up) + row, from, lds.act);
+        if constexpr (SharedQ8) {
+            if (s.gate_q8 || s.up_q8) gate_up_rows_mixed<M>(s.gate, s.gate_q8, s.up, s.up_q8, row0, from, lds.act);
+            else gate_up_rows<M, true>(static_cast<const block_q4_0*>(s.gate) + row, static_cast<const block_q4_0*>(s.up) + row, from, lds.act);
+        } else {
+            gate_up_rows<M, true>(static_cast<const block_q4_0*>(s.gate) + row, static_cast<const block_q4_0*>(s.up) + row, from, lds.act);
+        }
         if (wid < M) store_q8_1<true>(lds.act[wid][lane], s.q8m[wid * nbf + g]);
         return done(&at->ffn);
     }
@@ -1327,6 +1462,33 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
     g -= Routes * NBE;
     if (g < kOut) {
         const int row = g * 8 + wid;
+        if constexpr (SharedQ8) {
+            if (s.down_q8) {
+                const auto* wrow = static_cast<const block_q8_0*>(s.down) + size_t(row) * nbf;
+                const Q8Block w0 = load_w8(wrow[min(lane, nbf - 1)]);
+                wait_for(&at->ffn, ffns);
+                float acc[M] = {};
+                if (lane < nbf) {
+#pragma unroll
+                    for (int m = 0; m < M; ++m) acc[m] = q8_0_fma(w0, load_x(s.q8m[m * nbf + lane]), acc[m]);
+                }
+#pragma unroll
+                for (int t = 1; t < 3; ++t) {
+                    const int i = t * kWave + lane;
+                    if (i < nbf) {
+                        const Q8Block wb = load_w8(wrow[i]);
+#pragma unroll
+                        for (int m = 0; m < M; ++m) acc[m] = q8_0_fma(wb, load_x(s.q8m[m * nbf + i]), acc[m]);
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    acc[m] = dense_sum(acc[m]);
+                    if (!lane) s.mlp[m * E + row] = acc[m];
+                }
+                return done(&at->out);
+            }
+        }
         Q4Block w[3];
 #pragma unroll
         for (int t = 0; t < 3; ++t) w[t] = load_w(static_cast<const block_q4_0*>(s.down)[size_t(row) * nbf + min(t * kWave + lane, nbf - 1)]);
@@ -1586,11 +1748,21 @@ void launch_step(hipStream_t s, const Step& step, void* parts, int M, int F, flo
     auto* at = static_cast<MoeParts*>(parts);
     const dim3 block(256), rows(2 * M + 32 + F / 32 + kE / 8 + M * kDecodeTopK * kGate + kE / 8);
     const dim3 one(2 + 32 + F / 32 + kE / 8 + kDecodeTopK * kGate + kE / 16);
-    switch (M) {
-        case 1: k_moe_step<<<one, block, 0, s>>>(step, at, F, eps); break;
-        case 2: k_moe_rows<2><<<rows, block, 0, s>>>(step, at, F, eps); break;
-        case 3: k_moe_rows<3><<<rows, block, 0, s>>>(step, at, F, eps); break;
-        case 4: k_moe_rows<4><<<rows, block, 0, s>>>(step, at, F, eps); break;
+    const bool shared_q8 = step.gate_q8 || step.up_q8 || step.down_q8;
+    if (shared_q8) {
+        switch (M) {
+            case 1: k_moe_step<Step, true><<<one, block, 0, s>>>(step, at, F, eps); break;
+            case 2: k_moe_rows<2, Step, true><<<rows, block, 0, s>>>(step, at, F, eps); break;
+            case 3: k_moe_rows<3, Step, true><<<rows, block, 0, s>>>(step, at, F, eps); break;
+            case 4: k_moe_rows<4, Step, true><<<rows, block, 0, s>>>(step, at, F, eps); break;
+        }
+    } else {
+        switch (M) {
+            case 1: k_moe_step<Step, false><<<one, block, 0, s>>>(step, at, F, eps); break;
+            case 2: k_moe_rows<2, Step, false><<<rows, block, 0, s>>>(step, at, F, eps); break;
+            case 3: k_moe_rows<3, Step, false><<<rows, block, 0, s>>>(step, at, F, eps); break;
+            case 4: k_moe_rows<4, Step, false><<<rows, block, 0, s>>>(step, at, F, eps); break;
+        }
     }
 }
 } // namespace

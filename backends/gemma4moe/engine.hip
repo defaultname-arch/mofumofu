@@ -157,6 +157,8 @@ struct DevBuf {
 struct Layer {
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
     void *gate = nullptr, *up = nullptr, *down = nullptr;
+    GGMLType wq_type = GGMLType::Q4_0, wk_type = GGMLType::Q4_0, wv_type = GGMLType::Q4_0, wo_type = GGMLType::Q4_0;
+    GGMLType gate_type = GGMLType::Q4_0, up_type = GGMLType::Q4_0, down_type = GGMLType::Q4_0;
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr;
     float *post1 = nullptr, *pre2 = nullptr, *post2 = nullptr, *post = nullptr, *out_scale = nullptr;
     float *router = nullptr, *router_scale = nullptr, *down_scale = nullptr, *rope_freqs = nullptr;
@@ -181,6 +183,8 @@ struct DecodeGraph {
 struct DraftLayer {
     void *wq = nullptr, *wo = nullptr;
     void *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;
+    GGMLType wq_type = GGMLType::Q4_0, wo_type = GGMLType::Q4_0;
+    GGMLType ffn_gate_type = GGMLType::Q4_0, ffn_up_type = GGMLType::Q4_0, ffn_down_type = GGMLType::Q4_0;
     float *attn_norm = nullptr, *attn_q_norm = nullptr, *attn_post_norm = nullptr;
     float *ffn_norm = nullptr, *ffn_post_norm = nullptr, *out_scale = nullptr, *rope_freqs = nullptr;
     int n_head_q = 16, n_head_kv = 8, head_dim = 256, d_ff = 8192, kv_source = 28;
@@ -193,6 +197,7 @@ struct DraftState {
     int n_layer = 0, n_embd = 1024, n_embd_backbone = 2816, n_vocab = 262144, n_swa = 1024;
     float eps = 1e-6f;
     void *pre_proj = nullptr, *post_proj = nullptr, *output = nullptr;
+    GGMLType pre_proj_type = GGMLType::Q4_0, post_proj_type = GGMLType::Q4_0, output_type = GGMLType::Q4_0;
     float *output_norm = nullptr;
     std::vector<DraftLayer> layers;
     float *d_emb = nullptr, *d_xh = nullptr, *d_x = nullptr, *d_norm = nullptr;
@@ -245,14 +250,14 @@ private:
     }
     void upload(void* dst, std::uint64_t offset, std::size_t bytes);
     float* upload_f32(const TensorRef& t);
-    void* upload_q4(const TensorRef& t) {
+    void* upload_quant(const TensorRef& t) {
         void* p = alloc<void>(t.bytes);
         upload(p, t.offset, t.bytes);
         return p;
     }
     void load_draft(const std::string& path);
     void release();
-    void linear(hipStream_t st, const void* W, const block_q8_1* X, float* Y, int M, int N, int K);
+    void linear(hipStream_t st, GGMLType type, const void* W, const block_q8_1* X, float* Y, int M, int N, int K);
     void shared_ffn(hipStream_t st, const Layer& layer, int M);
     bool run_chunk(const std::int32_t* tokens, int M, int pos, bool want_out, bool verify = false,
                    std::span<const rdna4::ImageInput> images = {});
@@ -333,6 +338,7 @@ private:
     hipEvent_t staging_ev_[2] = {nullptr, nullptr};
 
     void* tok_embd_ = nullptr;
+    GGMLType tok_embd_type_ = GGMLType::Q4_0;
     float* output_norm_ = nullptr;
     std::vector<Layer> layers_;
 
@@ -530,7 +536,8 @@ void EngineImpl::load() {
     if (!file_) throw std::runtime_error("cannot open " + opt_.model_path);
 
     // Weights.
-    tok_embd_ = upload_q4(model_.tok_embd);
+    tok_embd_ = upload_quant(model_.tok_embd);
+    tok_embd_type_ = static_cast<GGMLType>(model_.tok_embd.type);
     output_norm_ = upload_f32(model_.output_norm);
     float* rope_freqs = upload_f32(model_.rope_freqs);
     layers_.assign(std::size_t(c.n_layer), {});
@@ -544,13 +551,22 @@ void EngineImpl::load() {
         const auto& t = model_.layers[std::size_t(il)];
         const auto& lc = c.layers[std::size_t(il)];
         auto& L = layers_[std::size_t(il)];
-        L.wq = upload_q4(t.wq);
-        L.wk = upload_q4(t.wk);
-        if (t.wv) L.wv = upload_q4(t.wv);
-        L.wo = upload_q4(t.wo);
-        L.gate = upload_q4(t.ffn_gate);
-        L.up = upload_q4(t.ffn_up);
-        L.down = upload_q4(t.ffn_down);
+        L.wq = upload_quant(t.wq);
+        L.wq_type = static_cast<GGMLType>(t.wq.type);
+        L.wk = upload_quant(t.wk);
+        L.wk_type = static_cast<GGMLType>(t.wk.type);
+        if (t.wv) {
+            L.wv = upload_quant(t.wv);
+            L.wv_type = static_cast<GGMLType>(t.wv.type);
+        }
+        L.wo = upload_quant(t.wo);
+        L.wo_type = static_cast<GGMLType>(t.wo.type);
+        L.gate = upload_quant(t.ffn_gate);
+        L.gate_type = static_cast<GGMLType>(t.ffn_gate.type);
+        L.up = upload_quant(t.ffn_up);
+        L.up_type = static_cast<GGMLType>(t.ffn_up.type);
+        L.down = upload_quant(t.ffn_down);
+        L.down_type = static_cast<GGMLType>(t.ffn_down.type);
         L.attn_norm = upload_f32(t.attn_norm);
         L.q_norm = upload_f32(t.q_norm);
         L.k_norm = upload_f32(t.k_norm);
@@ -983,23 +999,25 @@ void EngineImpl::refresh_report() {
     mem.experts_host = Bytes(place_.cold_total) * c.expert_bytes();
 }
 
-void EngineImpl::linear(hipStream_t st, const void* W, const block_q8_1* X, float* Y, int M, int N, int K) {
-    const bool ok = M <= kMaxDecodeRows ? g4::launch_gemv_q8_1_fast(st, GGMLType::Q4_0, W, X, Y, M, N, K)
-                                          : g4::launch_gemm_wmma_q8_1_fast(st, GGMLType::Q4_0, W, X, Y, M, N, K);
-    if (!ok) throw std::runtime_error("Q4_0 linear kernel rejected the shape");
+void EngineImpl::linear(hipStream_t st, GGMLType type, const void* W, const block_q8_1* X, float* Y, int M, int N,
+                        int K) {
+    const bool ok = M <= kMaxDecodeRows ? g4::launch_gemv_q8_1_fast(st, type, W, X, Y, M, N, K)
+                                          : g4::launch_gemm_wmma_q8_1_fast(st, type, W, X, Y, M, N, K);
+    if (!ok) throw std::runtime_error(std::string(g4::ggml_type_name(type)) + " linear kernel rejected the shape");
 }
 
 void EngineImpl::shared_ffn(hipStream_t st, const Layer& L, int M) {
     const int E = cfg().n_embd, F = cfg().ff;
-    if (M <= kMaxDecodeRows) {
-        if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, GGMLType::Q4_0, L.gate, L.up, q8f_, q8m_, M, F, E))
+    if (M <= kMaxDecodeRows && L.gate_type == L.up_type &&
+        (L.gate_type == GGMLType::Q4_0 || L.gate_type == GGMLType::Q4_K)) {
+        if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, L.gate_type, L.gate, L.up, q8f_, q8m_, M, F, E))
             throw std::runtime_error("dense gate/up kernel rejected the shape");
     } else {
-        linear(st, L.gate, q8f_, g_, M, F, E);
-        linear(st, L.up, q8f_, u_, M, F, E);
+        linear(st, L.gate_type, L.gate, q8f_, g_, M, F, E);
+        linear(st, L.up_type, L.up, q8f_, u_, M, F, E);
         g4::launch_geglu_q8_1(st, g_, u_, q8m_, M, F);
     }
-    linear(st, L.down, q8m_, mlp_, M, E, F);
+    linear(st, L.down_type, L.down, q8m_, mlp_, M, E, F);
 }
 
 void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify, const int32_t* positions, int l0,
@@ -1016,7 +1034,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
     const bool decode = M <= kMaxDecodeRows;
     const bool overlap = capture && graph_overlap_;
     if (l0 == 0) {
-        g4::launch_embed_lookup(st, GGMLType::Q4_0, tok_embd_, 0, c.n_vocab, E, tok, M, std::sqrt(float(E)), x_);
+        g4::launch_embed_lookup(st, tok_embd_type_, tok_embd_, 0, c.n_vocab, E, tok, M, std::sqrt(float(E)), x_);
         // Image embeddings enter as they are; only token embeddings are scaled.
         rdna4::runtime::for_images(chunk_images_, std::size_t(chunk_pos_), std::size_t(M), [&](const auto& image, std::size_t row) {
             HIP_OK(hipMemcpyAsync(x_ + row * std::size_t(E), image.rows, image.tokens() * std::size_t(E) * sizeof(float),
@@ -1028,12 +1046,14 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         const auto& lc = c.layers[std::size_t(il)];
         auto& L = layers_[std::size_t(il)];
         const int Q = c.q_dim(il), KV = c.kv_dim(il), hd = lc.head_dim;
-        if (decode) {
+        const bool qkv_q4 = L.wq_type == GGMLType::Q4_0 && L.wk_type == GGMLType::Q4_0 &&
+                            (!L.wv || L.wv_type == GGMLType::Q4_0);
+        if (decode && qkv_q4) {
             gpu::launch_qkv(st, {L.wq, q_, Q}, {L.wk, k_, KV}, {L.wv, v_, L.wv ? KV : 0}, q8a_, M, E);
         } else {
-            linear(st, L.wq, q8a_, q_, M, Q, E);
-            linear(st, L.wk, q8a_, k_, M, KV, E);
-            if (L.wv) linear(st, L.wv, q8a_, v_, M, KV, E);
+            linear(st, L.wq_type, L.wq, q8a_, q_, M, Q, E);
+            linear(st, L.wk_type, L.wk, q8a_, k_, M, KV, E);
+            if (L.wv) linear(st, L.wv_type, L.wv, q8a_, v_, M, KV, E);
         }
         g4::launch_qnorm_rope_neox_fast(st, q_, L.q_norm, L.rope_freqs, pos, M, c.n_head, hd, c.eps, lc.rope_base);
         g4::launch_kv_norm_rope_store_q8_fast(st, k_, lc.k_eq_v ? k_ : v_, L.k_norm, L.rope_freqs, pos, L.k_qs, L.k_d,
@@ -1053,7 +1073,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
                                              e_, e_bytes_);
             g4::launch_quantize_q8_1(st, att_, q8a_, M, Q);
         }
-        linear(st, L.wo, q8a_, proj_, M, E, Q);
+        linear(st, L.wo_type, L.wo, q8a_, proj_, M, E, Q);
         // FP32 pre2 rows are written only where CPU experts read them.
         const bool cpu_layer = hybrid_ && cpu_.has_cold(il);
         const bool last = il + 1 == c.n_layer;
@@ -1065,7 +1085,8 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             const gpu::MoeStep step{x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
                                       L.gate, L.up, L.down, L.exp_gate_up, L.exp_down, L.table, L.gate_up_stride, L.down_stride,
                                       L.post1, L.post2, L.post, L.out_scale, next, q8f_, q8p_, q8m_, dact_, rin_, rlog_, wts_,
-                                      mlp_, moe_, ids_, q8_out, f32_out};
+                                      mlp_, moe_, ids_, q8_out, f32_out,
+                                      L.gate_type == GGMLType::Q8_0, L.up_type == GGMLType::Q8_0, L.down_type == GGMLType::Q8_0};
             if (cached_) gpu::launch_moe_step(st, gpu::CachedMoeStep{step, cache_.view(), d_log_, il}, moe_parts_, M, c.ff, c.eps);
             else gpu::launch_moe_step(st, step, moe_parts_, M, c.ff, c.eps);
             continue;
@@ -1155,7 +1176,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             HIP_OK(rdna4::runtime::copy_pinned(d_h_nextn_, hidden, std::size_t(E) * 4, hipMemcpyDeviceToDevice, st));
         }
         g4::launch_quantize_q8_1(st, hidden, q8a_, rows, E);
-        linear(st, tok_embd_, q8a_, logits_, rows, c.n_vocab, E);
+        linear(st, tok_embd_type_, tok_embd_, q8a_, logits_, rows, c.n_vocab, E);
         g4::launch_softcap(st, logits_, std::int64_t(rows) * c.n_vocab, c.softcap);
         gpu::launch_argmax(st, logits_, rows, c.n_vocab, argmax_scratch_, d_argmax_,
                            d_compact_ ? &d_compact_->argmax : nullptr);
@@ -1179,14 +1200,16 @@ void EngineImpl::load_draft(const std::string& path) {
     if (!tok_t || int(tok_t->ne[1]) != c.n_vocab)
         throw std::invalid_argument("Gemma 26B A4B MTP vocabulary mismatch");
     const Bytes before_bytes = device_bytes_;
-    auto upload_t = [&](const std::string& name, bool required, GGMLType expect_type) -> void* {
+    auto upload_t = [&](const std::string& name, bool required, std::initializer_list<GGMLType> allowed,
+                        GGMLType* out_type = nullptr) -> void* {
         const auto* t = df.find_tensor(name);
         if (!t) {
             if (required) throw std::invalid_argument("Gemma 26B A4B MTP missing tensor " + name);
             return nullptr;
         }
-        if (t->type != expect_type)
+        if (std::find(allowed.begin(), allowed.end(), t->type) == allowed.end())
             throw std::invalid_argument("Gemma 26B A4B MTP unsupported type on " + name);
+        if (out_type) *out_type = t->type;
         std::vector<std::uint8_t> buf(t->nbytes);
         if (!df.read_tensor(*t, buf.data()))
             throw std::runtime_error("Gemma 26B A4B MTP read failed on " + name);
@@ -1195,8 +1218,9 @@ void EngineImpl::load_draft(const std::string& path) {
         return dev;
     };
     auto upload_f = [&](const std::string& name, bool required) -> float* {
-        return static_cast<float*>(upload_t(name, required, GGMLType::F32));
+        return static_cast<float*>(upload_t(name, required, {GGMLType::F32}));
     };
+    const std::initializer_list<GGMLType> kDraftQuant = {GGMLType::Q4_0, GGMLType::Q8_0, GGMLType::Q4_K, GGMLType::Q6_K};
     auto& d = draft_;
     d.n_layer = df.get_i32(p + "nextn_predict_layers", df.get_i32(p + "block_count", 4));
     d.n_embd = df.get_i32(p + "embedding_length", 1024);
@@ -1214,9 +1238,9 @@ void EngineImpl::load_draft(const std::string& path) {
     const int def_head = df.get_i32(p + "attention.head_count", 16);
     const int def_ff = df.get_i32(p + "feed_forward_length", 8192);
 
-    d.pre_proj = upload_t("nextn.pre_projection.weight", true, GGMLType::Q4_0);
-    d.post_proj = upload_t("nextn.post_projection.weight", true, GGMLType::Q4_0);
-    d.output = upload_t("token_embd.weight", true, GGMLType::Q4_0);
+    d.pre_proj = upload_t("nextn.pre_projection.weight", true, kDraftQuant, &d.pre_proj_type);
+    d.post_proj = upload_t("nextn.post_projection.weight", true, kDraftQuant, &d.post_proj_type);
+    d.output = upload_t("token_embd.weight", true, kDraftQuant, &d.output_type);
     d.output_norm = upload_f("output_norm.weight", true);
     float* global_rf = upload_f("rope_freqs.weight", false);
 
@@ -1247,11 +1271,11 @@ void EngineImpl::load_draft(const std::string& path) {
             dl.rope_freqs = upload_f(pfx + "rope_freqs.weight", false);
             if (!dl.rope_freqs) dl.rope_freqs = global_rf;
         }
-        dl.wq = upload_t(pfx + "attn_q.weight", true, GGMLType::Q4_0);
-        dl.wo = upload_t(pfx + "attn_output.weight", true, GGMLType::Q4_0);
-        dl.ffn_gate = upload_t(pfx + "ffn_gate.weight", true, GGMLType::Q4_0);
-        dl.ffn_up = upload_t(pfx + "ffn_up.weight", true, GGMLType::Q4_0);
-        dl.ffn_down = upload_t(pfx + "ffn_down.weight", true, GGMLType::Q4_0);
+        dl.wq = upload_t(pfx + "attn_q.weight", true, kDraftQuant, &dl.wq_type);
+        dl.wo = upload_t(pfx + "attn_output.weight", true, kDraftQuant, &dl.wo_type);
+        dl.ffn_gate = upload_t(pfx + "ffn_gate.weight", true, kDraftQuant, &dl.ffn_gate_type);
+        dl.ffn_up = upload_t(pfx + "ffn_up.weight", true, kDraftQuant, &dl.ffn_up_type);
+        dl.ffn_down = upload_t(pfx + "ffn_down.weight", true, kDraftQuant, &dl.ffn_down_type);
     }
     const int max_q8_k = std::max({2 * d.n_embd_backbone, max_q_dim, max_ff, d.n_embd});
     d.d_emb = alloc<float>(std::size_t(d.n_embd_backbone) * 4);
@@ -1284,14 +1308,14 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
     const int32_t* draft_pos = d_tokens_ + 1;
 
     // 1. Target embedding + concat [emb, h_in] -> pre_proj -> d_x
-    g4::launch_embed_lookup(st, GGMLType::Q4_0, tok_embd_, 0, c.n_vocab, d.n_embd_backbone,
+    g4::launch_embed_lookup(st, tok_embd_type_, tok_embd_, 0, c.n_vocab, d.n_embd_backbone,
                             d_tokens_, 1, std::sqrt(float(d.n_embd_backbone)), d.d_emb);
     const float* h_src = (step_idx == 0)
         ? (d_h_nextn_ + std::size_t(h_nextn_row_) * std::size_t(d.n_embd_backbone))
         : d.d_h_cur;
     g4::launch_concat_lastdim(st, d.d_emb, h_src, d.d_xh, 1, d.n_embd_backbone);
     g4::launch_quantize_q8_1(st, d.d_xh, d.d_q8, 1, 2 * d.n_embd_backbone);
-    linear(st, d.pre_proj, d.d_q8, d.d_x, 1, d.n_embd, 2 * d.n_embd_backbone);
+    linear(st, d.pre_proj_type, d.pre_proj, d.d_q8, d.d_x, 1, d.n_embd, 2 * d.n_embd_backbone);
 
     // 2. 4 draft transformer layers sharing target layers 28 (SWA) and 29 (Global) KV caches
     for (int il = 0; il < d.n_layer; ++il) {
@@ -1299,7 +1323,7 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
         const auto& dl_kv = layers_[std::size_t(dl.kv_source)];
         const int q_dim = dl.n_head_q * dl.head_dim;
         if (il == 0) g4::launch_rms_norm_q8_1(st, d.d_x, dl.attn_norm, d.d_q8, nullptr, 1, d.n_embd, d.eps);
-        linear(st, dl.wq, d.d_q8, d.d_q, 1, q_dim, d.n_embd);
+        linear(st, dl.wq_type, dl.wq, d.d_q8, d.d_q, 1, q_dim, d.n_embd);
         g4::launch_qnorm_rope_neox_fast(st, d.d_q, dl.attn_q_norm, dl.rope_freqs, draft_pos, 1,
                                         dl.n_head_q, dl.head_dim, d.eps, dl.rope_base);
         const bool wrote = g4::launch_flash_decode_q8_fast(
@@ -1309,15 +1333,23 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
             dl.is_swa ? d.n_swa : 0, kv_max_pos_, dl.rope_base, dl.k_eq_v,
             kFdMaxSplits, nullptr, 0, d.d_q8, nullptr);
         if (!wrote) g4::launch_quantize_q8_1(st, d.d_att, d.d_q8, 1, q_dim);
-        linear(st, dl.wo, d.d_q8, d.d_proj, 1, d.n_embd, q_dim);
+        linear(st, dl.wo_type, dl.wo, d.d_q8, d.d_proj, 1, d.n_embd, q_dim);
         g4::launch_post_norm_add_pre_norm_q8_1(st, d.d_x, d.d_proj, dl.attn_post_norm, nullptr,
                                                dl.ffn_norm, d.d_q8, nullptr, 1, d.n_embd, d.eps);
-        block_q8_1* ff_q8 = reinterpret_cast<block_q8_1*>(d.d_ff_gate);
-        if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, GGMLType::Q4_0, dl.ffn_gate, dl.ffn_up,
-                                                     d.d_q8, ff_q8, 1, dl.d_ff, d.n_embd)) {
-            throw std::runtime_error("Gemma 26B A4B MTP draft gate/up kernel rejected shape");
+        block_q8_1* ff_q8 = d.d_q8;
+        if (dl.ffn_gate_type == dl.ffn_up_type &&
+            (dl.ffn_gate_type == GGMLType::Q4_0 || dl.ffn_gate_type == GGMLType::Q4_K)) {
+            ff_q8 = reinterpret_cast<block_q8_1*>(d.d_ff_gate);
+            if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, dl.ffn_gate_type, dl.ffn_gate, dl.ffn_up,
+                                                         d.d_q8, ff_q8, 1, dl.d_ff, d.n_embd)) {
+                throw std::runtime_error("Gemma 26B A4B MTP draft gate/up kernel rejected shape");
+            }
+        } else {
+            linear(st, dl.ffn_gate_type, dl.ffn_gate, d.d_q8, d.d_ff_gate, 1, dl.d_ff, d.n_embd);
+            linear(st, dl.ffn_up_type, dl.ffn_up, d.d_q8, d.d_ff_up, 1, dl.d_ff, d.n_embd);
+            g4::launch_geglu_q8_1(st, d.d_ff_gate, d.d_ff_up, ff_q8, 1, dl.d_ff);
         }
-        linear(st, dl.ffn_down, ff_q8, d.d_proj, 1, d.n_embd, dl.d_ff);
+        linear(st, dl.ffn_down_type, dl.ffn_down, ff_q8, d.d_proj, 1, d.n_embd, dl.d_ff);
         const bool has_next = (il + 1 < d.n_layer);
         g4::launch_post_norm_add_pre_norm_q8_1(st, d.d_x, d.d_proj, dl.ffn_post_norm, dl.out_scale,
                                                has_next ? d.layers[std::size_t(il + 1)].attn_norm : d.output_norm,
@@ -1325,8 +1357,8 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
     }
 
     // 3. Post-projection for next draft step + draft LM head argmax
-    linear(st, d.post_proj, d.d_q8, d.d_h_cur, 1, d.n_embd_backbone, d.n_embd);
-    linear(st, d.output, d.d_q8, logits_, 1, d.n_vocab, d.n_embd);
+    linear(st, d.post_proj_type, d.post_proj, d.d_q8, d.d_h_cur, 1, d.n_embd_backbone, d.n_embd);
+    linear(st, d.output_type, d.output, d.d_q8, logits_, 1, d.n_vocab, d.n_embd);
     gpu::launch_argmax(st, logits_, 1, d.n_vocab, argmax_scratch_, d_argmax_);
     if (staged) *staged = stage_logits(1);
     HIP_OK(done_.finish(st));

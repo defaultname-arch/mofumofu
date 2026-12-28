@@ -29,7 +29,7 @@ namespace g4moe {
 inline constexpr int kQK = 32;               // Q4_0 / Q8_0 / Q8_1 block size
 inline constexpr std::size_t kQ4_0Bytes = 18; // fp16 d + 16 nibble bytes
 inline constexpr std::size_t kQ8_0Bytes = 34; // fp16 d + 32 int8
-inline constexpr std::uint32_t kGgmlQ4_0 = 2, kGgmlF32 = 0;
+inline constexpr std::uint32_t kGgmlQ4_0 = 2, kGgmlQ8_0 = 8, kGgmlQ4_K = 12, kGgmlQ6_K = 14, kGgmlF32 = 0;
 inline constexpr int kMaxDecodeRows = 4;
 inline constexpr int kDecodeTopK = 8;
 inline constexpr int kMaxDecodeRoutes = kMaxDecodeRows * kDecodeTopK;

@@ -63,7 +63,11 @@ struct Writer {
         for (auto d : ne) put(ti, d), elems *= d;
         put(ti, type);
         put(ti, offset);
-        const std::uint64_t bytes = type == kGgmlQ4_0 ? elems / 32 * 18 : elems * 4;
+        const std::uint64_t bytes = type == kGgmlQ4_0 ? elems / 32 * 18
+                                  : type == kGgmlQ8_0 ? elems / 32 * 34
+                                  : type == kGgmlQ4_K ? elems / 256 * 144
+                                  : type == kGgmlQ6_K ? elems / 256 * 210
+                                                      : elems * 4;
         offset += (bytes + 31) / 32 * 32;
         ++n_t;
     }
@@ -80,7 +84,8 @@ struct Writer {
 
 struct Variant {
     std::uint32_t experts = 128;
-    bool drop_down_scale = false, q8_attn_q = false, extra_tensor = false;
+    bool drop_down_scale = false, q8_expert = false, bad_dense_type = false, q4k_ffn_down = false, extra_tensor = false;
+    bool q8_mid_dense = false, mixed_dense = false;
 };
 
 fs::path write_a4b(const fs::path& dir, const std::string& name, const Variant& v = {}) {
@@ -110,29 +115,30 @@ fs::path write_a4b(const fs::path& dir, const std::string& name, const Variant& 
     w.f32("gemma4.final_logit_softcapping", 30.0f);
     w.u32("gemma4.attention.sliding_window", 1024);
     w.u32("gemma4.expert_feed_forward_length", 704);
-    const std::uint32_t Q4 = kGgmlQ4_0, F = kGgmlF32;
+    const std::uint32_t Q4 = kGgmlQ4_0, Q8 = kGgmlQ8_0, F = kGgmlF32;
     w.tensor("output_norm.weight", F, {2816});
     w.tensor("rope_freqs.weight", F, {256});
-    w.tensor("token_embd.weight", Q4, {2816, 262144});
+    w.tensor("token_embd.weight", v.mixed_dense ? kGgmlQ6_K : Q4, {2816, 262144});
     for (int i = 0; i < 30; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         const std::uint64_t hd = swa[std::size_t(i)] ? 256 : 512, q = 16 * hd, k = kv[std::size_t(i)] * hd;
-        w.tensor(b + "attn_k.weight", Q4, {2816, k});
+        const bool mid_q8 = v.q8_mid_dense && i >= 12 && i <= 19;
+        w.tensor(b + "attn_k.weight", v.mixed_dense && i == 1 ? Q8 : Q4, {2816, k});
         w.tensor(b + "attn_k_norm.weight", F, {hd});
         w.tensor(b + "attn_norm.weight", F, {2816});
-        w.tensor(b + "attn_output.weight", Q4, {q, 2816});
-        w.tensor(b + "attn_q.weight", v.q8_attn_q && i == 3 ? 8u : Q4, {2816, q});
+        w.tensor(b + "attn_output.weight", mid_q8 ? Q8 : (v.mixed_dense && i == 2 ? kGgmlQ4_K : Q4), {q, 2816});
+        w.tensor(b + "attn_q.weight", v.bad_dense_type && i == 3 ? 6u : (v.mixed_dense && i == 0 ? Q8 : Q4), {2816, q});
         w.tensor(b + "attn_q_norm.weight", F, {hd});
-        if (swa[std::size_t(i)]) w.tensor(b + "attn_v.weight", Q4, {2816, k});
-        w.tensor(b + "ffn_down.weight", Q4, {2112, 2816});
+        if (swa[std::size_t(i)]) w.tensor(b + "attn_v.weight", v.mixed_dense && i == 1 ? kGgmlQ6_K : Q4, {2816, k});
+        w.tensor(b + "ffn_down.weight", v.q4k_ffn_down && i == 3 ? kGgmlQ4_K : (mid_q8 || (v.mixed_dense && i == 4) ? Q8 : Q4), {2112, 2816});
         if (!(v.drop_down_scale && i == 7)) w.tensor(b + "ffn_down_exps.scale", F, {v.experts});
-        w.tensor(b + "ffn_down_exps.weight", Q4, {704, 2816, v.experts});
-        w.tensor(b + "ffn_gate.weight", Q4, {2816, 2112});
+        w.tensor(b + "ffn_down_exps.weight", v.q8_expert && i == 3 ? Q8 : Q4, {704, 2816, v.experts});
+        w.tensor(b + "ffn_gate.weight", v.mixed_dense && i == 4 ? Q8 : Q4, {2816, 2112});
         w.tensor(b + "ffn_gate_inp.scale", F, {2816});
         w.tensor(b + "ffn_gate_inp.weight", F, {2816, v.experts});
         w.tensor(b + "ffn_gate_up_exps.weight", Q4, {2816, 1408, v.experts});
         w.tensor(b + "ffn_norm.weight", F, {2816});
-        w.tensor(b + "ffn_up.weight", Q4, {2816, 2112});
+        w.tensor(b + "ffn_up.weight", v.mixed_dense && i == 4 ? Q8 : Q4, {2816, 2112});
         w.tensor(b + "layer_output_scale.weight", F, {1});
         w.tensor(b + "post_attention_norm.weight", F, {2816});
         w.tensor(b + "post_ffw_norm.weight", F, {2816});
@@ -176,14 +182,51 @@ void test_gguf(const fs::path& dir) {
     std::string err;
     REQUIRE(parses(write_a4b(dir, "a4b.gguf"), m, err));
     check_model_shape(m);
+    REQUIRE(m.q8_0_tensors == 0 && m.k_quant_tensors == 0);
     // Sum of the 266 Q4_0 and 392 F32 tensor payloads (13.26 GiB, 14.23 GB).
     constexpr Bytes a4b_tensor_bytes = 14233222264ull;
     REQUIRE(m.tensor_bytes == a4b_tensor_bytes);
+
+    // Fine-tuned QAT Q4_0 checkpoint with Q8_0 on blk.12..19 attn_output & ffn_down (16 Q8_0 tensors).
+    {
+        ModelFile q8m;
+        Variant v;
+        v.q8_mid_dense = true;
+        REQUIRE(parses(write_a4b(dir, "a4b-q8mid.gguf", v), q8m, err));
+        REQUIRE(q8m.q4_0_tensors == 250 && q8m.q8_0_tensors == 16 && q8m.k_quant_tensors == 0 && q8m.f32_tensors == 392);
+        REQUIRE(q8m.expert_bytes == m.expert_bytes);
+        // 7 * (4096*2816) + 1 * (8192*2816) + 8 * (2112*2816) = 151,388,160 elems; +16 bytes / 32 elems = +75,694,080 bytes.
+        REQUIRE(q8m.tensor_bytes == a4b_tensor_bytes + 75694080ull);
+        REQUIRE(q8m.dense_bytes() == m.dense_bytes() + 75694080ull);
+        for (int il = 0; il < 30; ++il) {
+            const std::uint32_t expect = (il >= 12 && il <= 19) ? kGgmlQ8_0 : kGgmlQ4_0;
+            REQUIRE(q8m.layers[std::size_t(il)].wo.type == expect);
+            REQUIRE(q8m.layers[std::size_t(il)].ffn_down.type == expect);
+            REQUIRE(q8m.layers[std::size_t(il)].gate_up_exps.type == kGgmlQ4_0);
+        }
+    }
+    // Mixed dense quantizations (Q8_0 on attn/ffn, Q4_K/Q6_K on K%256 dense projections).
+    {
+        ModelFile mx;
+        Variant v;
+        v.mixed_dense = true;
+        REQUIRE(parses(write_a4b(dir, "a4b-mixed.gguf", v), mx, err));
+        REQUIRE(mx.q4_0_tensors == 258 && mx.q8_0_tensors == 5 && mx.k_quant_tensors == 3 && mx.f32_tensors == 392);
+        REQUIRE(mx.tok_embd.type == kGgmlQ6_K);
+        REQUIRE(mx.layers[0].wq.type == kGgmlQ8_0);
+        REQUIRE(mx.layers[1].wk.type == kGgmlQ8_0 && mx.layers[1].wv.type == kGgmlQ6_K);
+        REQUIRE(mx.layers[2].wo.type == kGgmlQ4_K);
+        REQUIRE(mx.layers[4].ffn_gate.type == kGgmlQ8_0 && mx.layers[4].ffn_up.type == kGgmlQ8_0 &&
+                mx.layers[4].ffn_down.type == kGgmlQ8_0);
+    }
+
     const struct { Variant v; const char* expect; } bad[] = {
-        {{64, false, false, false}, "26B A4B shape"},
-        {{128, true, false, false}, "missing blk.7.ffn_down_exps.scale"},
-        {{128, false, true, false}, "only Q4_0"},
-        {{128, false, false, true}, "unexpected tensor"},
+        {{64, false, false, false, false, false, false, false}, "26B A4B shape"},
+        {{128, true, false, false, false, false, false, false}, "missing blk.7.ffn_down_exps.scale"},
+        {{128, false, true, false, false, false, false, false}, "only Q4_0"},
+        {{128, false, false, true, false, false, false, false}, "has GGML type 6"},
+        {{128, false, false, false, true, false, false, false}, "expected 2 (Q4_0)/8 (Q8_0)"},
+        {{128, false, false, false, false, true, false, false}, "unexpected tensor"},
     };
     int i = 0;
     for (const auto& b : bad) {
@@ -192,7 +235,7 @@ void test_gguf(const fs::path& dir) {
         REQUIRE(!parses(write_a4b(dir, "bad" + std::to_string(i++) + ".gguf", b.v), x, e));
         if (e.find(b.expect) == std::string::npos) throw std::runtime_error("unexpected rejection message: " + e);
     }
-    std::cout << "gguf: synthetic 26B A4B header parses (266 Q4_0 + 392 F32), 4 malformed variants rejected\n";
+    std::cout << "gguf: synthetic 26B A4B headers parse (pure Q4_0 + Q8_0/K-quant dense variants), 6 malformed variants rejected\n";
 #ifdef G4MOE_TEST_MODEL
     const fs::path real = G4MOE_TEST_MODEL;
     std::error_code ec;

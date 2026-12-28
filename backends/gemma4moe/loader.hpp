@@ -35,7 +35,7 @@ struct ModelFile {
     TensorRef tok_embd, output_norm, rope_freqs;
     std::vector<LayerTensors> layers;
     Bytes tensor_bytes = 0, expert_bytes = 0;
-    std::size_t q4_0_tensors = 0, f32_tensors = 0;
+    std::size_t q4_0_tensors = 0, q8_0_tensors = 0, k_quant_tensors = 0, f32_tensors = 0;
 
     // Opens the GGUF header (no tensor payloads), validates the 26B A4B shape and maps every tensor.
     bool open(const std::string& file, std::string& err);

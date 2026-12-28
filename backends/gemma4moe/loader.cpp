@@ -29,12 +29,23 @@ struct Mapper {
     const g4::GGUFFile& f;
     std::string& err;
     Bytes total = 0;
-    std::size_t q4 = 0, f32 = 0;
-    std::unordered_set<std::string> mapped;
+    std::size_t q4 = 0, q8 = 0, kq = 0, f32 = 0;
+    std::unordered_set<std::string> mapped{};
 
-    // Maps a tensor that must exist with the given type and shape (trailing dims default to 1).
-    bool need(const std::string& name, std::uint32_t type, std::initializer_list<std::int64_t> shape, TensorRef& out,
-              bool optional = false) {
+    static const char* type_name(std::uint32_t type) {
+        switch (type) {
+            case kGgmlF32:  return "F32";
+            case kGgmlQ4_0: return "Q4_0";
+            case kGgmlQ8_0: return "Q8_0";
+            case kGgmlQ4_K: return "Q4_K";
+            case kGgmlQ6_K: return "Q6_K";
+            default:        return "?";
+        }
+    }
+
+    // Maps a tensor that must exist with one of the allowed types and exact shape (trailing dims default to 1).
+    bool need_any(const std::string& name, std::initializer_list<std::uint32_t> allowed,
+                  std::initializer_list<std::int64_t> shape, TensorRef& out, bool optional = false) {
         const auto* t = f.find_tensor(name);
         if (!t) {
             if (optional) return true;
@@ -49,19 +60,34 @@ struct Mapper {
             err = name + " has shape " + shape_text(have) + ", expected " + shape_text(want);
             return false;
         }
-        if (std::uint32_t(t->type) != type) {
-            err = name + " has GGML type " + std::to_string(std::uint32_t(t->type)) + ", expected " +
-                  std::to_string(type) + (type == kGgmlQ4_0 ? " (Q4_0; only Q4_0 QAT checkpoints are supported)" : "");
+        const std::uint32_t got = std::uint32_t(t->type);
+        if (std::find(allowed.begin(), allowed.end(), got) == allowed.end()) {
+            std::string expect;
+            for (auto ty : allowed) {
+                if (!expect.empty()) expect += "/";
+                expect += std::to_string(ty) + " (" + type_name(ty) + ")";
+            }
+            const bool only_q4 = allowed.size() == 1 && *allowed.begin() == kGgmlQ4_0;
+            err = name + " has GGML type " + std::to_string(got) + ", expected " + expect +
+                  (only_q4 ? " (only Q4_0 routed experts are supported)" : "");
             return false;
         }
         out.offset = t->abs_offset;
         out.bytes = t->nbytes;
-        out.type = type;
+        out.type = got;
         out.ne = want;
         total += t->nbytes;
         mapped.insert(name);
-        (type == kGgmlQ4_0 ? q4 : f32) += 1;
+        if (got == kGgmlQ4_0) ++q4;
+        else if (got == kGgmlQ8_0) ++q8;
+        else if (got == kGgmlQ4_K || got == kGgmlQ6_K) ++kq;
+        else ++f32;
         return true;
+    }
+
+    bool need(const std::string& name, std::uint32_t type, std::initializer_list<std::int64_t> shape, TensorRef& out,
+              bool optional = false) {
+        return need_any(name, {type}, shape, out, optional);
     }
 };
 
@@ -154,7 +180,9 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
     }
     Mapper m{f, err};
     const std::int64_t E = cfg.n_embd, V = cfg.n_vocab, X = cfg.n_expert, F = cfg.ff, EF = cfg.expert_ff;
-    if (!m.need("token_embd.weight", kGgmlQ4_0, {E, V}, tok_embd) ||
+    const std::initializer_list<std::uint32_t> kDense256 = {kGgmlQ4_0, kGgmlQ8_0, kGgmlQ4_K, kGgmlQ6_K};
+    const std::initializer_list<std::uint32_t> kDense32 = {kGgmlQ4_0, kGgmlQ8_0};
+    if (!m.need_any("token_embd.weight", kDense256, {E, V}, tok_embd) ||
         !m.need("output_norm.weight", kGgmlF32, {E}, output_norm) ||
         !m.need("rope_freqs.weight", kGgmlF32, {cfg.head_dim_glb / 2}, rope_freqs))
         return false;
@@ -165,17 +193,17 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
         const std::string b = "blk." + std::to_string(il) + ".";
         const std::int64_t Q = cfg.q_dim(il), KV = cfg.kv_dim(il), D = l.head_dim;
         if (!m.need(b + "attn_norm.weight", kGgmlF32, {E}, t.attn_norm) ||
-            !m.need(b + "attn_q.weight", kGgmlQ4_0, {E, Q}, t.wq) ||
-            !m.need(b + "attn_k.weight", kGgmlQ4_0, {E, KV}, t.wk) ||
-            !m.need(b + "attn_v.weight", kGgmlQ4_0, {E, KV}, t.wv, true) ||
+            !m.need_any(b + "attn_q.weight", kDense256, {E, Q}, t.wq) ||
+            !m.need_any(b + "attn_k.weight", kDense256, {E, KV}, t.wk) ||
+            !m.need_any(b + "attn_v.weight", kDense256, {E, KV}, t.wv, true) ||
             !m.need(b + "attn_q_norm.weight", kGgmlF32, {D}, t.q_norm) ||
             !m.need(b + "attn_k_norm.weight", kGgmlF32, {D}, t.k_norm) ||
-            !m.need(b + "attn_output.weight", kGgmlQ4_0, {Q, E}, t.wo) ||
+            !m.need_any(b + "attn_output.weight", kDense256, {Q, E}, t.wo) ||
             !m.need(b + "post_attention_norm.weight", kGgmlF32, {E}, t.post_attn_norm) ||
             !m.need(b + "ffn_norm.weight", kGgmlF32, {E}, t.ffn_norm) ||
-            !m.need(b + "ffn_gate.weight", kGgmlQ4_0, {E, F}, t.ffn_gate) ||
-            !m.need(b + "ffn_up.weight", kGgmlQ4_0, {E, F}, t.ffn_up) ||
-            !m.need(b + "ffn_down.weight", kGgmlQ4_0, {F, E}, t.ffn_down) ||
+            !m.need_any(b + "ffn_gate.weight", kDense32, {E, F}, t.ffn_gate) ||
+            !m.need_any(b + "ffn_up.weight", kDense32, {E, F}, t.ffn_up) ||
+            !m.need_any(b + "ffn_down.weight", kDense32, {F, E}, t.ffn_down) ||
             !m.need(b + "post_ffw_norm_1.weight", kGgmlF32, {E}, t.post_ffw_norm_1) ||
             !m.need(b + "pre_ffw_norm_2.weight", kGgmlF32, {E}, t.pre_ffw_norm_2) ||
             !m.need(b + "ffn_gate_inp.weight", kGgmlF32, {E, X}, t.router) ||
@@ -197,6 +225,8 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
     }
     tensor_bytes = m.total;
     q4_0_tensors = m.q4;
+    q8_0_tensors = m.q8;
+    k_quant_tensors = m.kq;
     f32_tensors = m.f32;
     for (const auto& t : f.tensors()) {
         if (!m.mapped.count(t.name)) {

@@ -97,6 +97,8 @@ struct MoeStep {
     // Input of the next layer, either may be null.
     block_q8_1* q8_out;
     float* f32_out;
+    // Shared FFN dense weight format flags (false = Q4_0, true = Q8_0).
+    bool gate_q8 = false, up_q8 = false, down_q8 = false;
 };
 struct CachedMoeStep : MoeStep { // With a cache instead of exp_gate_up to down_blocks.
     rdna4::runtime::ExpertCacheView cache;
