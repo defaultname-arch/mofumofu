@@ -4,6 +4,7 @@
 // kernels.hip   the state of a token (depth mixing, controllers, convolutions), attention and decode
 // prefill.hip   matrix products of many tokens with WMMA, grouped experts and attention
 #include "config.hpp"
+#include <rdna4/runtime/expert_cache.hpp>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -115,14 +116,24 @@ void launch_attention(hipStream_t s, const AttentionArgs& a, float* partial, std
 
 // Router of one token: IDs and weights. With `host`, the IDs and x also go to host memory, then the flag to `sequence`.
 struct RouteHost { float x[kHidden]; std::int32_t ids[kActive]; std::uint32_t sequence; };
+// With `cache`, finds the experts in an expert cache instead, and the IDs go to its log.
+struct ExpertPick { const std::uint8_t *record{}, *from{}; }; // from: in RAM, to be copied to the record first.
+struct RouteCache {
+    runtime::ExpertCacheView view{};
+    ExpertPick* picks{};      // [8]
+    std::int32_t* log{};      // [8], mapped host memory
+    int layer{};              // In the cache.
+    bool first{};             // The first router of this cache in the step.
+};
 void launch_route(hipStream_t s, const float* w, const float* bias, const float* x, float* logits, std::uint32_t* counter,
-                  std::int32_t* ids, float* weights, float scale, RouteHost* host, std::uint32_t sequence);
+                  std::int32_t* ids, float* weights, float scale, RouteHost* host, std::uint32_t sequence, const RouteCache& cache = {});
 
 struct ExpertArgs {
     const ExpertRef* refs{};  // [128]
     const std::int32_t* ids{};
     const float *gate_up_scale{}, *down_scale{}; // [128] by expert ID, null for Q8_0
     bool nvfp4{};
+    const ExpertPick* picks{}; // [8] instead of refs, in decode only.
 };
 void launch_expert_up(hipStream_t s, const ExpertArgs& a, const float* x, float* hidden);     // hidden: [8][1152]
 void launch_expert_down(hipStream_t s, const ExpertArgs& a, const float* hidden, float* out); // out: [8][2304]

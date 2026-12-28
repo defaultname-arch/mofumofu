@@ -11,9 +11,12 @@
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/sampler.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <ranges>
 
 namespace q35 {
 namespace {
@@ -24,7 +27,7 @@ using rdna4::runtime::copy_pinned;
 using Clock = std::chrono::steady_clock;
 
 constexpr int kCandidates = 4096;   // Logits of a compact decode.
-constexpr float kDecay = 1.f / 256; // Of the use of an expert, per token.
+constexpr float kDecay = 1.f / 32; // Of the use of an expert, per token.
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 class HybridSession final : public rdna4::Session {
@@ -280,8 +283,8 @@ private:
         }
         launch_route(s, a, n, c_.E);
         r.profile.mark(s, "router");
-        if (r.absent) fetch_absent(r, number);
-        const auto* answers = r.absent ? r.answers.device() : nullptr;
+        if (r.lost) fetch_absent(r, number);
+        const auto* answers = r.lost ? r.answers.device() : nullptr;
         launch_experts_up(s, l.experts, a.picks, answers, n, hidden, c_.E);
         r.profile.mark(s, "experts up");
         launch_experts_down(s, l.experts, a.picks, answers, hidden, r.buffer<>(Work::OneRows), a.weights, c_.E, tail(r, next, c_.eps));
@@ -332,8 +335,11 @@ private:
                     cold_ += r.where[index] & kOutside;
                 }
         }
+        const bool saved = !r.saving.empty() && r.saved.done();
+        if (saved) finish_saving(r);
+        bool any = false;
         for (auto& k : r.kinds) {
-            bool moved = k.offered.empty();
+            bool moved = k.offered.empty() || saved;
             for (std::size_t n = 0; n < k.offered.size(); ++n) {
                 const int by = std::exchange(k.taken_by[n], -1);
                 if (by < 0) continue;
@@ -344,18 +350,113 @@ private:
                 moved = true;
             }
             if (moved) offer(r, k);
+            any |= moved;
+        }
+        if (r.absent && any) {
+            save_cold(r);
+            r.lost = std::ranges::find(r.where, kOutside) != r.where.end();
         }
         _mm_sfence();
     }
+
+    // ---- Too little RAM for a copy of every expert ----
+    // An expert needs one place, a slot or a record in RAM. So those that will lose their slot next get the records of experts
+    // that will keep theirs. Only if both together are too small, the least used experts are left to the file.
+
+    static void finish_saving(Rank& r) {
+        r.saved.wait();
+        for (const auto& s : r.saving) r.pinned[std::size_t(s.index)] = s.record;
+        r.saving.clear();
+    }
+    // Records nobody needs: of the most used experts in VRAM, except for the `taboo` slots. Best last.
+    static std::vector<int> donors(const Rank& r, const Kind& k, std::span<const int> taboo, std::size_t most) {
+        std::vector<char> no(k.slots.size());
+        for (const int s : taboo) no[std::size_t(s)] = 1;
+        std::vector<int> found;
+        for (std::size_t s = 0; s < k.slots.size(); ++s) if (!no[s] && r.pinned[std::size_t(k.slots[s].index)]) found.push_back(k.slots[s].index);
+        const auto use = [&](int i) { return r.use[std::size_t(i)]; };
+        const auto n = std::min(most, found.size());
+        std::ranges::partial_sort(found, found.begin() + std::ptrdiff_t(n), std::greater{}, use);
+        found.resize(n);
+        std::ranges::reverse(found);
+        return found;
+    }
+    // The least used experts outside of VRAM that have a record. Best last.
+    std::vector<int> least_used(const Rank& r, std::size_t kind, std::size_t most) const {
+        std::vector<int> found;
+        for (std::size_t i = 0; i < r.where.size(); ++i)
+            if (r.where[i] & kOutside && r.pinned[i] && std::size_t(r.layers[i / std::size_t(c_.experts)].kind) == kind) found.push_back(int(i));
+        const auto n = std::min(most, found.size());
+        std::ranges::partial_sort(found, found.begin() + std::ptrdiff_t(n), {}, [&](int i) { return r.use[std::size_t(i)]; });
+        found.resize(n);
+        std::ranges::reverse(found);
+        return found;
+    }
+    static std::uint8_t* take_record(Rank& r, std::vector<int>& from) {
+        const int index = from.back();
+        from.pop_back();
+        return std::exchange(r.pinned[std::size_t(index)], nullptr);
+    }
+    void save_cold(Rank& r) {
+        if (!r.saving.empty()) return;
+        constexpr std::size_t kMost = 48;
+        bool left_out = false;
+        for (std::size_t kind = 0; kind < r.kinds.size(); ++kind) {
+            auto& k = r.kinds[kind];
+            std::vector<int> need;
+            for (const int s : k.cold) if (need.size() < kMost && !r.pinned[std::size_t(k.slots[std::size_t(s)].index)]) need.push_back(s);
+            if (need.empty()) continue;
+            auto from = donors(r, k, k.cold, need.size());
+            std::vector<int> least;
+            if (from.size() < need.size() && k.too_many()) least = least_used(r, kind, need.size() - from.size());
+            // The most used ones first, if there are not enough records for all.
+            for (const int s : std::views::reverse(need)) {
+                const auto& slot = k.slots[std::size_t(s)];
+                std::uint8_t* record;
+                if (!from.empty()) record = take_record(r, from);
+                else if (!least.empty() && r.use[std::size_t(least.back())] < r.use[std::size_t(slot.index)]) {
+                    r.where[std::size_t(least.back())] = kOutside;
+                    record = take_record(r, least);
+                    left_out = true;
+                } else break;
+                check(hipMemcpyAsync(record, slot.data, k.record, hipMemcpyDeviceToHost, r.copies), "save an expert");
+                r.saving.push_back({slot.index, record});
+            }
+        }
+        if (left_out) {
+            // The GPU may not look for an expert in a record that is being overwritten.
+            upload_table(r);
+            Event known;
+            known.record(r.stream);
+            known.wait();
+        }
+        if (!r.saving.empty()) r.saved.record(r.copies);
+    }
+
     static void offer(Rank& r, Kind& k) {
         const auto count = std::min<std::size_t>(kMaxSpares, k.slots.size() / 2);
         k.offered.resize(k.slots.size());
         std::iota(k.offered.begin(), k.offered.end(), 0);
         const auto use = [&](int s) { return r.use[std::size_t(k.slots[std::size_t(s)].index)]; };
-        std::ranges::partial_sort(k.offered, k.offered.begin() + std::ptrdiff_t(count), {}, use);
-        k.offered.resize(count);
+        const auto window = r.absent ? std::min(k.slots.size(), count * 3 / 2) : count;
+        std::ranges::partial_sort(k.offered, k.offered.begin() + std::ptrdiff_t(window), {}, use);
+        k.offered.resize(window);
+        if (r.absent) {
+            k.cold = k.offered;
+            // Without a copy in RAM an expert keeps its slot, unless the file is the right place for it.
+            float least = -1;
+            if (k.too_many()) {
+                least = 1e30f;
+                const auto kind = int(&k - r.kinds.data());
+                const auto experts = r.where.size() / r.layers.size();
+                for (std::size_t i = 0; i < r.where.size(); ++i)
+                    if (r.where[i] & kOutside && r.pinned[i] && r.layers[i / experts].kind == kind) least = std::min(least, r.use[i]);
+            }
+            std::erase_if(k.offered, [&](int s) { const auto i = std::size_t(k.slots[std::size_t(s)].index); return !r.pinned[i] && r.use[i] > least; });
+            k.offered.resize(std::min(count, k.offered.size()));
+        }
         const auto experts = int(r.where.size() / r.layers.size());
-        for (std::size_t n = 0; n < count; ++n) {
+        for (std::size_t n = 0; n < k.offered.size(); ++n) {
             const auto& slot = k.slots[std::size_t(k.offered[n])];
             k.spares[n] = {reinterpret_cast<std::uint64_t>(slot.data), r.home(slot.index), std::uint32_t(slot.index), slot.index / experts};
         }
@@ -647,6 +748,7 @@ private:
     // After a prompt: experts that it used more go into the slots of less used ones.
     void adapt(Rank& r) {
         std::size_t moved = 0;
+        if (!r.saving.empty()) finish_saving(r);
         for (auto& k : r.kinds) {
             const auto kind = std::size_t(&k - r.kinds.data());
             std::vector<int> outside, slots(k.slots.size());
@@ -660,9 +762,37 @@ private:
             std::size_t n = 0;
             while (n < std::size_t(most) && r.use[std::size_t(outside[n])] > use(slots[n]) * 1.1f + .002f) ++n;
             const auto each = std::size_t(kStaging / k.record);
-            for (std::size_t i = 0; i < n; i += each) {
-                const auto now = std::span(std::as_const(outside)).subspan(i, std::min(each, n - i));
-                copy_over(r, now, k.record, int(i / each & 1), [&](std::size_t j) { return k.slots[std::size_t(slots[i + j])].data; });
+            const auto leaving = [&](std::size_t i) { return k.slots[std::size_t(slots[i])].index; };
+            std::vector<int> from, least;
+            if (r.absent && n) {
+                // Those with a copy in RAM go first: whoever takes their slot leaves a record for the next.
+                std::ranges::stable_partition(slots.begin(), slots.begin() + std::ptrdiff_t(n), [&](int s) { return r.pinned[std::size_t(k.slots[std::size_t(s)].index)] != nullptr; });
+                from = donors(r, k, std::span(std::as_const(slots)).first(n), n);
+                if (k.too_many()) {
+                    std::vector<char> comes(r.where.size());
+                    for (std::size_t i = 0; i < n; ++i) comes[std::size_t(outside[i])] = 1;
+                    least = least_used(r, kind, 2 * n);
+                    std::erase_if(least, [&](int i) { return comes[std::size_t(i)] != 0; });
+                }
+            }
+            for (std::size_t i = 0, side = 0; i < n; side ^= 1) {
+                std::size_t count = 0;
+                for (; count < each && i + count < n; ++count) {
+                    if (!r.absent || r.pinned[std::size_t(leaving(i + count))]) continue;
+                    auto& record = r.pinned[std::size_t(leaving(i + count))];
+                    if (!from.empty()) record = take_record(r, from);
+                    else if (!k.too_many() && count) break; // The next round has the records of this one.
+                    else if (!least.empty() && r.use[std::size_t(least.back())] < r.use[std::size_t(leaving(i + count))]) {
+                        r.where[std::size_t(least.back())] = kOutside;
+                        record = take_record(r, least);
+                    } else continue;
+                    // The stream keeps the order: out before the next one comes in.
+                    check(hipMemcpyAsync(record, k.slots[std::size_t(slots[i + count])].data, k.record, hipMemcpyDeviceToHost, r.copies), "save an expert");
+                }
+                const auto now = std::span(std::as_const(outside)).subspan(i, count);
+                copy_over(r, now, k.record, int(side), [&](std::size_t j) { return k.slots[std::size_t(slots[i + j])].data; });
+                if (r.absent) for (const int index : now) if (r.pinned[std::size_t(index)]) from.push_back(index);
+                i += count;
             }
             for (std::size_t i = 0; i < n; ++i) {
                 auto& slot = k.slots[std::size_t(slots[i])];
@@ -676,6 +806,7 @@ private:
         moved_ += moved;
         if (!moved) return;
         check(hipStreamSynchronize(r.copies), "move experts");
+        r.lost = r.absent && std::ranges::find(r.where, kOutside) != r.where.end();
         upload_table(r);
         (void)hipStreamQuery(r.stream);
     }

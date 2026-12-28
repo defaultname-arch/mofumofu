@@ -6,7 +6,7 @@
 
 **A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.3.3](https://img.shields.io/badge/release-v0.3.3-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)
+[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 source build](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.3.3](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.3.4](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -37,11 +37,12 @@
 - **Speculative decoding in normal chat.** Gemma 4 / Qwen4 / NemoChonk MTP drafts and Muse-Glimmer (GGUF & FITQ) / QFN DFlash-2 drafts all work with `temperature`, `top_k`, `top_p`, `min_p` and `repeat_penalty`. Exact rejection sampling preserves the target model's output distribution.
 - **Tool calling, JSON output, and image input.** The OpenAI API supports `tool_calls` and grammar-constrained `response_format` (`json_object` / `json_schema`), streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
 - **Fast long context up to 512K–1M.** Context limits follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
+- **Shares the GPU with your desktop.** Plans leave the VRAM that a monitor or other programs hold and keep the rest of a MoE model in RAM. With 5 GB of VRAM taken on one RX 9070 XT, Gemma 4 26B A4B with its MTP draft still writes **262 tok/s** (v0.3.3: 71).
 - **One ~66 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
 
 ## Quick Start
 
-1. Download **`mofu-0.3.3-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.3 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.3.4-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.4 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -222,7 +223,7 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.3-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.4-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -258,6 +259,7 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 | `--primary N --secondary M` | Explicit HIP device ordinals (`-1` disables secondary GPU). Qwen3.8-Flash-Next uses a second GPU only if you name it |
 | `--placement frozen\|async\|epoch` | Expert residency policy for DeepSeek and NemoChonk |
 | `--host-limit MIB` | Simulate a PC with this much RAM (Qwen models), or cap the RAM budget (other models) |
+| `--vram-limit MIB` | Plan with at most this much VRAM on each GPU, for example to leave room for a game |
 | `--plan-only` | Emit JSON placement plan without loading weights |
 | `--tokens ... --steps N --repeat K --json OUT` | Deterministic token-ID benchmark and parity harness |
 
@@ -268,7 +270,7 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 
 - **Target GPUs**: AMD Radeon RX 9000 series (`gfx1200`, `gfx1201`). Auto-selection prefers `gfx1201` / calibrated highest-bandwidth compute GPU as primary and secondary display GPU as secondary. Override with `--primary N --secondary M` (`--secondary -1` forces single GPU).
 - **Automatic single-GPU fallback**: when auto-selected dual-GPU placement does not fit, the planner retries each RDNA 4 GPU individually (fastest first) and picks the first one that fits. Explicit `--primary` / `--secondary` and TP2 split overrides are never replaced.
-- **Display GPU reserve**: on a monitor-driving GPU, live DXGI WDDM budget/usage already account for the desktop, so the planner keeps **1 GiB** of compositing headroom (or measured DWM usage + 512 MiB if larger; 3 GiB fallback without DXGI). Override with `MOFU_DISPLAY_RESERVE_MIB` (`256..8192`).
+- **VRAM of other programs**: on Windows the planner reads how much VRAM all programs have in use, as in the Task Manager, and plans with the rest, less 5% that Windows needs. A GPU with a monitor keeps another **1 GiB** for windows that open later (`MOFU_DISPLAY_RESERVE_MIB`, `256..8192`). This happens once at the start: after closing a game or ComfyUI, restart `mofu` to get their VRAM. `mofu doctor` shows what is free.
 - **Context length**: the placement planner prices contexts up to **256K (`262,144`) tokens** where VRAM allows, using 64-bit byte accounting and reporting exact shortfalls when a plan does not fit.
 - **Minimal ROCm runtime**: every model runs on just three stock ROCm Windows DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocm_kpack.dll`). hipBLAS and rocBLAS are not needed.
 - **WDDM Pinned-Memory Limits (32–64 GB RAM)**: `mofumofu` queries DXGI `NON_LOCAL` budgets (`mofu doctor`) and applies adaptive pinned/pageable fallbacks to avoid page-fault storms and OOMs.
@@ -320,7 +322,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.3` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.4` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ### Linux Build (ROCm / RDNA 4)

@@ -501,7 +501,8 @@ __global__ __launch_bounds__(kDownWaves * kWave) void k_grouped_down_sum(
 // Prefill routing: deterministic per-expert slot lists (slot order) and 64-row tiles. One block of 1024 threads.
 __global__ __launch_bounds__(1024) void k_route_build(const int* __restrict__ ids, const int* __restrict__ table,
                                                       int M, int n_expert, int top_k, int* __restrict__ perm,
-                                                      int* __restrict__ tiles, int* __restrict__ n_tiles, int max_tiles) {
+                                                      int* __restrict__ tiles, int* __restrict__ n_tiles, int max_tiles,
+                                                      unsigned* __restrict__ use) {
     __shared__ int cnt[256], off[257];
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     const int total = M * top_k;
@@ -536,6 +537,10 @@ __global__ __launch_bounds__(1024) void k_route_build(const int* __restrict__ id
         off[n_expert] = acc;
         *n_tiles = min(nt, max_tiles);
     }
+    if (use && threadIdx.x < n_expert) {
+        n_tiles[kTileCounts + threadIdx.x] = cnt[threadIdx.x];
+        use[threadIdx.x] += cnt[threadIdx.x];
+    }
     __syncthreads();
     for (int e = wid; e < n_expert; e += nw) {
         if (table[e] < 0) continue;
@@ -569,11 +574,13 @@ __device__ __forceinline__ i32x2 load_i8x8(const int8_t* p) {
     return v;
 }
 
+template <bool Cached>
 __global__ __launch_bounds__(128) void k_moe_gemm(const block_q4_0* __restrict__ W, const int* __restrict__ table,
                                                   const int* __restrict__ tiles, const int* __restrict__ n_tiles,
                                                   const int* __restrict__ perm, const block_q8_1* __restrict__ X,
                                                   int x_div, float* __restrict__ Y, const float* __restrict__ row_scale,
-                                                  int N, int K, size_t slot_blocks) {
+                                                  int N, int K, size_t slot_blocks, const std::uint64_t* __restrict__ where,
+                                                  size_t part) {
     __shared__ alignas(16) int8_t x_sh[64][72];
     __shared__ alignas(16) int8_t w_sh[64][72];
     __shared__ float x_d[2][64];
@@ -583,8 +590,9 @@ __global__ __launch_bounds__(128) void k_moe_gemm(const block_q4_0* __restrict__
     const int tile = blockIdx.y;
     if (tile >= *n_tiles) return;
     const int e = tiles[tile * 4 + 0], r0 = tiles[tile * 4 + 1], rows = tiles[tile * 4 + 2];
+    if (Cached && !where[e]) return;
     const int n_blk = K >> 5;
-    const block_q4_0* We = W + (size_t)table[e] * slot_blocks;
+    const block_q4_0* We = Cached ? reinterpret_cast<const block_q4_0*>(where[e] + part) : W + (size_t)table[e] * slot_blocks;
 
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const int lane_i = lane & 15, lane_h = lane >> 4, wm = wid >> 1, wn = wid & 1;
@@ -690,13 +698,26 @@ __global__ __launch_bounds__(128) void k_moe_gemm(const block_q4_0* __restrict__
 }
 
 __global__ __launch_bounds__(256) void k_moe_geglu(const float* __restrict__ H, const int* __restrict__ ids,
-                                                   const int* __restrict__ table, block_q8_1* __restrict__ act, int EF) {
+                                                   const int* __restrict__ table, block_q8_1* __restrict__ act, int EF,
+                                                   const std::uint64_t* __restrict__ where) {
     const int slot = blockIdx.y, b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int nb = EF / 32;
-    if (b >= nb || table[ids[slot]] < 0) return;
+    if (b >= nb || (where ? !where[ids[slot]] : table[ids[slot]] < 0)) return;
     const float* h = H + (size_t)slot * 2 * EF;
     const int i = b * 32 + lane;
     store_q8_1(gelu_tanh(h[i]) * h[EF + i], act[(size_t)slot * nb + b]);
+}
+
+// Copies the experts of a list that the batch uses, 32 KiB a workgroup.
+constexpr int kFetchBytes = 32768;
+__global__ __launch_bounds__(256) void k_fetch(const ExpertFetch* __restrict__ list, const int* __restrict__ counts, int bytes) {
+    const ExpertFetch f = list[blockIdx.y];
+    if (!counts[f.expert]) return;
+    const std::size_t from = std::size_t(blockIdx.x) * kFetchBytes;
+    const int n = int(min(std::size_t(kFetchBytes), bytes - from) / 16);
+    const auto* source = reinterpret_cast<const uint4*>(f.from + from);
+    auto* to = reinterpret_cast<uint4*>(f.to + from);
+    for (int i = threadIdx.x; i < n; i += 256) to[i] = source[i];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -784,6 +805,8 @@ struct MoeParts {
     unsigned read, prep, router, routed, ffn, experts, out, ends; // Finished workgroups, zero between launches.
     int slot[kMaxDecodeRoutes];
     DecodeGroups groups;
+    const std::uint8_t *record[kMaxDecodeRoutes], *from[kMaxDecodeRoutes]; // With a cache. from: copy it to the record first.
+    unsigned fetches; // The routes with a from, one bit each.
 };
 __device__ __forceinline__ void done(unsigned* parts) {
     __syncthreads();
@@ -821,6 +844,9 @@ __device__ __forceinline__ float dense_sum(float v) {
     return v;
 }
 
+using rdna4::runtime::fetch, rdna4::runtime::find_expert;
+template <class Step> constexpr bool kCached = false;
+template <> constexpr bool kCached<CachedMoeStep> = true;
 // launch_moe_prep for one token. Reads all it needs at first, before the others keep the memory busy.
 __device__ __forceinline__ void prep_step(const MoeStep& s, int m, float* red, unsigned* read, float eps) {
     constexpr int E = 2816, N = E / 256;
@@ -969,9 +995,14 @@ __device__ __forceinline__ void route_logits(const MoeStep& s, MoeParts* at, int
     }
 }
 
+constexpr int kUpRow = 2816 / kQK * int(sizeof(block_q4_0)), kDownRow = kExpertFf / kQK * int(sizeof(block_q4_0)); // Bytes.
+constexpr std::size_t kUpAt = std::size_t(kExpertFf) * kUpRow, kDownAt = 2 * kUpAt;                              // In a record.
+
 // Register limits: more would let fewer workgroups run at a time, less would spill.
-__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_moe_step(MoeStep s, MoeParts* at, int F, float eps) {
+template <class Step>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_moe_step(Step s, MoeParts* at, int F, float eps) {
 #pragma clang fp reassociate(off) contract(off)
+    constexpr bool Cached = kCached<Step>;
     constexpr int E = 2816, NB = E / kQK, EF = kExpertFf, NBE = EF / kQK, Top = kDecodeTopK, Turns = (NB + 31) / 32;
     constexpr int kRouters = 32, kGate = EF / 32, kPair = 2;
     __shared__ union {
@@ -984,6 +1015,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
     int g = blockIdx.x;
     if (g == 0) {
         prep_step(s, 0, lds.red[0], &at->read, eps);
+        if constexpr (Cached) if (!s.layer && !threadIdx.x) *s.cache.taken = 0;
         return done(&at->prep);
     }
     g -= 1;
@@ -993,7 +1025,20 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
         if (!wid) {
             int id;
             const float share = top_of_wave(s.logits, s.down_scale, &id);
-            if (lane < Top) s.ids[lane] = id, s.wts[lane] = share, at->slot[lane] = s.table[id];
+            if (lane < Top) {
+                s.ids[lane] = id, s.wts[lane] = share;
+                if constexpr (!Cached) at->slot[lane] = s.table[id];
+            }
+            if constexpr (Cached) {
+                const std::uint8_t *record = nullptr, *from = nullptr;
+                if (lane < Top) {
+                    find_expert(s.cache, s.layer, id, record, from);
+                    at->record[lane] = record, at->from[lane] = from;
+                    s.log[s.layer * kMaxDecodeRoutes + lane] = id;
+                }
+                const auto fetches = unsigned(__ballot(from != nullptr));
+                if (!lane) at->fetches = fetches;
+            }
         }
         return done(&at->routed);
     }
@@ -1014,7 +1059,15 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
             g -= ffns;
             row = g % kGate * 32 + wid * 4;
             to = s.act + g;
-            gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(at->slot[g / kGate]) * s.gate_up_blocks + size_t(row) * NB;
+            if constexpr (Cached) {
+                const auto *record = at->record[g / kGate], *source = at->from[g / kGate];
+                fetch(record, source, size_t(g % kGate) * 32 * kUpRow, 32 * kUpRow);
+                fetch(record, source, size_t(g % kGate) * 32 * kUpRow + kUpAt, 32 * kUpRow);
+                if (source) __syncthreads();
+                gate = reinterpret_cast<const block_q4_0*>(record) + size_t(row) * NB;
+            } else {
+                gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(at->slot[g / kGate]) * s.gate_up_blocks + size_t(row) * NB;
+            }
             up = gate + size_t(EF) * NB;
         }
         Q4Block wg[4], wu[4];
@@ -1073,12 +1126,24 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
         const int row = (g * 8 + wid) * kPair;
         constexpr int kTurns = (Top * NBE + 31) / 32;
         wait_for(&at->routed, 1);
+        if constexpr (Cached) {
+            unsigned left = at->fetches;
+            if (left) {
+                for (; left; left &= left - 1) {
+                    const int k = __ffs(left) - 1;
+                    fetch(at->record[k], at->from[k], kDownAt + size_t(g) * 8 * kPair * kDownRow, 8 * kPair * kDownRow);
+                }
+                __syncthreads();
+            }
+        }
         Q4Block w[kTurns][kPair];
         float share[kTurns];
 #pragma unroll
         for (int t = 0; t < kTurns; ++t) {
             const int j = min(t * kWave + lane, Top * NBE - 1), k = j / NBE;
-            const auto* from = static_cast<const block_q4_0*>(s.exp_down) + size_t(at->slot[k]) * s.down_blocks + size_t(row) * NBE + j - k * NBE;
+            const auto* down = Cached ? reinterpret_cast<const block_q4_0*>(at->record[k] + kDownAt)
+                                      : static_cast<const block_q4_0*>(s.exp_down) + size_t(at->slot[k]) * s.down_blocks;
+            const auto* from = down + size_t(row) * NBE + j - k * NBE;
 #pragma unroll
             for (int r = 0; r < kPair; ++r) w[t][r] = load_w(from[r * NBE]);
             share[t] = s.wts[k];
@@ -1104,8 +1169,9 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_m
 }
 
 // The groups of launch_router_topk for M tokens, from their logits.
-template <int M>
-__device__ __forceinline__ void top_experts_rows(const MoeStep& s, MoeParts* at) {
+template <int M, class Step>
+__device__ __forceinline__ void top_experts_rows(const Step& s, MoeParts* at) {
+    constexpr bool Cached = kCached<Step>;
     constexpr int Top = kDecodeTopK, Routes = M * Top;
     __shared__ int slots[Routes];
     const int t = threadIdx.x, wid = t >> 5, lane = t & 31;
@@ -1115,7 +1181,8 @@ __device__ __forceinline__ void top_experts_rows(const MoeStep& s, MoeParts* at)
         if (lane < Top) {
             s.ids[wid * Top + lane] = id;
             s.wts[wid * Top + lane] = share;
-            at->slot[wid * Top + lane] = slots[wid * Top + lane] = s.table[id];
+            if constexpr (Cached) slots[wid * Top + lane] = s.log[s.layer * kMaxDecodeRoutes + wid * Top + lane] = id;
+            else at->slot[wid * Top + lane] = slots[wid * Top + lane] = s.table[id];
         }
     }
     __syncthreads();
@@ -1126,8 +1193,18 @@ __device__ __forceinline__ void top_experts_rows(const MoeStep& s, MoeParts* at)
         for (int r = 0; r < Routes; ++r) same |= unsigned(__shfl(mine, r, kWave) == mine) << r;
         const bool leads = mine >= 0 && !(same & ((1u << lane) - 1u));
         const unsigned leaders = static_cast<unsigned>(__ballot(leads));
+        if constexpr (Cached) { // The group carries the number of its first route instead of a slot.
+            const int first = mine >= 0 ? __ffs(same) - 1 : 0;
+            const std::uint8_t *record = nullptr, *from = nullptr;
+            if (leads) find_expert(s.cache, s.layer, mine, record, from);
+            const auto address = reinterpret_cast<std::uint64_t>(record);
+            const std::uint64_t low = unsigned(__shfl(int(unsigned(address)), first, kWave)), high = unsigned(__shfl(int(unsigned(address >> 32)), first, kWave));
+            if (lane < Routes) at->record[lane] = reinterpret_cast<const std::uint8_t*>(high << 32 | low), at->from[lane] = from;
+            const auto fetches = unsigned(__ballot(from != nullptr));
+            if (!lane) at->fetches = fetches;
+        }
         if (leads) {
-            ExpertGroup group{mine, int(__popc(same)), {}};
+            ExpertGroup group{Cached ? lane : mine, int(__popc(same)), {}};
 #pragma unroll
             for (int i = 0; i < M; ++i, same &= same - 1) group.routes[i] = same ? __ffs(same) - 1 : 0;
             at->groups.experts[__popc(leaders & ((1u << lane) - 1u))] = group;
@@ -1173,23 +1250,33 @@ __device__ __forceinline__ void gate_up_rows(const block_q4_0* gate, const block
     }
     __syncthreads();
 }
-template <int R>
-__device__ __forceinline__ void expert_rows(const MoeStep& s, const ExpertGroup& group, int part, float (*act)[32]) {
+template <int R, class Step>
+__device__ __forceinline__ void expert_rows(const Step& s, const MoeParts* at, const ExpertGroup& group, int part, float (*act)[32]) {
     constexpr int NB = 2816 / kQK;
     const block_q8_1* from[R];
 #pragma unroll
     for (int m = 0; m < R; ++m) from[m] = s.q8p + group.routes[m] / kDecodeTopK * NB;
-    const auto* gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(group.slot) * s.gate_up_blocks +
-                       size_t(part * 32 + (threadIdx.x >> 5) * 4) * NB;
+    const block_q4_0* gate;
+    if constexpr (kCached<Step>) {
+        const auto *record = at->record[group.slot], *source = at->from[group.slot];
+        fetch(record, source, size_t(part) * 32 * kUpRow, 32 * kUpRow);
+        fetch(record, source, size_t(part) * 32 * kUpRow + kUpAt, 32 * kUpRow);
+        if (source) __syncthreads();
+        gate = reinterpret_cast<const block_q4_0*>(record);
+    } else {
+        gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(group.slot) * s.gate_up_blocks;
+    }
+    gate += size_t(part * 32 + (threadIdx.x >> 5) * 4) * NB;
     gate_up_rows<R, false>(gate, gate + size_t(kExpertFf) * NB, from, act);
     const int wid = threadIdx.x >> 5;
     if (wid < R) store_q8_1(act[wid][threadIdx.x & 31], s.act[group.routes[wid] * (kExpertFf / kQK) + part]);
 }
 
 // k_moe_step for M tokens. An expert that several of them use is read once.
-template <int M>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_moe_rows(MoeStep s, MoeParts* at, int F, float eps) {
+template <int M, class Step>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_moe_rows(Step s, MoeParts* at, int F, float eps) {
 #pragma clang fp reassociate(off) contract(off)
+    constexpr bool Cached = kCached<Step>;
     constexpr int E = 2816, NB = E / kQK, NBE = kExpertFf / kQK, Top = kDecodeTopK, Routes = M * Top, kRouters = 32, kOut = E / 8;
     __shared__ union {
         float red[2][8];
@@ -1201,6 +1288,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
     int g = blockIdx.x;
     if (g < M) {
         prep_step(s, g, lds.red[0], &at->read, eps);
+        if constexpr (Cached) if (!s.layer && !g && !threadIdx.x) *s.cache.taken = 0;
         return done(&at->prep);
     }
     g -= M;
@@ -1228,10 +1316,10 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
         if (which < at->groups.count) {
             const ExpertGroup& group = at->groups.experts[which];
             switch (group.count) {
-                case 1: expert_rows<1>(s, group, part, lds.act); break;
-                case 2: expert_rows<2>(s, group, part, lds.act); break;
-                case 3: if constexpr (M > 2) expert_rows<3>(s, group, part, lds.act); break;
-                case 4: if constexpr (M > 3) expert_rows<4>(s, group, part, lds.act); break;
+                case 1: expert_rows<1>(s, at, group, part, lds.act); break;
+                case 2: expert_rows<2>(s, at, group, part, lds.act); break;
+                case 3: if constexpr (M > 2) expert_rows<3>(s, at, group, part, lds.act); break;
+                case 4: if constexpr (M > 3) expert_rows<4>(s, at, group, part, lds.act); break;
             }
         }
         return done(&at->experts);
@@ -1261,6 +1349,16 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
         const int row = g * 8 + wid;
         constexpr int kTurns = (Top * NBE + 31) / 32;
         wait_for(&at->routed, 1);
+        if constexpr (Cached) {
+            unsigned left = at->fetches;
+            if (left) {
+                for (; left; left &= left - 1) {
+                    const int k = __ffs(left) - 1;
+                    fetch(at->record[k], at->from[k], kDownAt + size_t(g) * 8 * kDownRow, 8 * kDownRow);
+                }
+                __syncthreads();
+            }
+        }
 #pragma clang loop unroll(disable)
         for (int m = 0; m < M; ++m) { // What tokens share comes from the cache.
             Q4Block w[kTurns];
@@ -1268,7 +1366,9 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_m
 #pragma unroll
             for (int t = 0; t < kTurns; ++t) {
                 const int j = min(t * kWave + lane, Top * NBE - 1), k = m * Top + j / NBE;
-                w[t] = load_w(static_cast<const block_q4_0*>(s.exp_down)[size_t(at->slot[k]) * s.down_blocks + size_t(row) * NBE + j % NBE]);
+                const auto* down = Cached ? reinterpret_cast<const block_q4_0*>(at->record[k] + kDownAt)
+                                          : static_cast<const block_q4_0*>(s.exp_down) + size_t(at->slot[k]) * s.down_blocks;
+                w[t] = load_w(down[size_t(row) * NBE + j % NBE]);
                 share[t] = s.wts[k];
             }
             if (!m) wait_for(&at->experts, Routes * NBE);
@@ -1444,22 +1544,29 @@ void launch_grouped_experts(hipStream_t s, const void* gate_up, const void* down
 }
 
 void launch_route_build(hipStream_t s, const int* ids, const int* table, int M, int n_expert, int top_k,
-                        int* perm, int* tiles, int* n_tiles, int max_tiles) {
-    k_route_build<<<dim3(1), dim3(1024), 0, s>>>(ids, table, M, n_expert, top_k, perm, tiles, n_tiles, max_tiles);
+                        int* perm, int* tiles, int* n_tiles, int max_tiles, unsigned* use) {
+    k_route_build<<<dim3(1), dim3(1024), 0, s>>>(ids, table, M, n_expert, top_k, perm, tiles, n_tiles, max_tiles, use);
+}
+
+void launch_fetch(hipStream_t s, const ExpertFetch* list, int count, const int* n_tiles, std::size_t bytes) {
+    if (count <= 0) return;
+    k_fetch<<<dim3((bytes + kFetchBytes - 1) / kFetchBytes, count), dim3(256), 0, s>>>(list, n_tiles + kTileCounts, int(bytes));
 }
 
 void launch_moe_gemm(hipStream_t s, const void* W, const int* table, const int* tiles, const int* n_tiles,
                      int max_tiles, const int* perm, const block_q8_1* X, int x_div, float* Y,
-                     const float* row_scale, int N, int K, std::size_t slot_blocks) {
+                     const float* row_scale, int N, int K, std::size_t slot_blocks, const std::uint64_t* where, std::size_t part) {
     if (max_tiles <= 0) return;
-    k_moe_gemm<<<dim3((N + 63) / 64, max_tiles), dim3(128), 0, s>>>((const block_q4_0*)W, table, tiles, n_tiles, perm,
-                                                                    X, x_div, Y, row_scale, N, K, slot_blocks);
+    const dim3 grid((N + 63) / 64, max_tiles), block(128);
+    const auto* w = static_cast<const block_q4_0*>(W);
+    if (where) k_moe_gemm<true><<<grid, block, 0, s>>>(w, table, tiles, n_tiles, perm, X, x_div, Y, row_scale, N, K, slot_blocks, where, part);
+    else k_moe_gemm<false><<<grid, block, 0, s>>>(w, table, tiles, n_tiles, perm, X, x_div, Y, row_scale, N, K, slot_blocks, where, part);
 }
 
 void launch_moe_geglu(hipStream_t s, const float* H, const int* ids, const int* table, block_q8_1* act,
-                      int slots, int EF) {
+                      int slots, int EF, const std::uint64_t* where) {
     if (slots <= 0) return;
-    k_moe_geglu<<<dim3((EF / 32 + 7) / 8, slots), dim3(256), 0, s>>>(H, ids, table, act, EF);
+    k_moe_geglu<<<dim3((EF / 32 + 7) / 8, slots), dim3(256), 0, s>>>(H, ids, table, act, EF, where);
 }
 
 void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_rows, int rows_per_token,
@@ -1472,17 +1579,23 @@ void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_
 }
 
 std::size_t moe_step_bytes() { return sizeof(MoeParts); }
-void launch_moe_step(hipStream_t s, const MoeStep& step, void* parts, int M, int F, float eps) {
+namespace {
+template <class Step>
+void launch_step(hipStream_t s, const Step& step, void* parts, int M, int F, float eps) {
     constexpr int kE = 2816, kGate = kExpertFf / kQK;
     auto* at = static_cast<MoeParts*>(parts);
     const dim3 block(256), rows(2 * M + 32 + F / 32 + kE / 8 + M * kDecodeTopK * kGate + kE / 8);
+    const dim3 one(2 + 32 + F / 32 + kE / 8 + kDecodeTopK * kGate + kE / 16);
     switch (M) {
-        case 1: k_moe_step<<<dim3(2 + 32 + F / 32 + kE / 8 + kDecodeTopK * kGate + kE / 16), block, 0, s>>>(step, at, F, eps); break;
+        case 1: k_moe_step<<<one, block, 0, s>>>(step, at, F, eps); break;
         case 2: k_moe_rows<2><<<rows, block, 0, s>>>(step, at, F, eps); break;
         case 3: k_moe_rows<3><<<rows, block, 0, s>>>(step, at, F, eps); break;
         case 4: k_moe_rows<4><<<rows, block, 0, s>>>(step, at, F, eps); break;
     }
 }
+} // namespace
+void launch_moe_step(hipStream_t s, const MoeStep& step, void* parts, int M, int F, float eps) { launch_step(s, step, parts, M, F, eps); }
+void launch_moe_step(hipStream_t s, const CachedMoeStep& step, void* parts, int M, int F, float eps) { launch_step(s, step, parts, M, F, eps); }
 
 void launch_argmax(hipStream_t s, const float* x, int M, int n, void* scratch, int* out, CompactArgmax* compact) {
     k_argmax<<<dim3(256, M), dim3(256), 0, s>>>(x, n, static_cast<ArgmaxScratch*>(scratch), out, compact);

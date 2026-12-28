@@ -41,6 +41,7 @@ __global__ void k_signal_route_flag(int32_t* flag, int32_t val) {
 }
 
 constexpr unsigned kMaxCompact = 1024;
+constexpr std::size_t prompt_tables_bytes() { return std::size_t(30) * 8 * 128 * sizeof(std::uint64_t); } // Up to 8 rounds a layer.
 struct DeviceCompact {
     gpu::CompactArgmax argmax;
     rdna4::LogitCandidate entries[kMaxCompact];
@@ -284,6 +285,30 @@ private:
     void restore_elastic();
     void refresh_report();
 
+    // Expert cache (rdna4/runtime/expert_residency.hpp): every layer runs on the GPU, experts outside VRAM come over PCIe when needed.
+    struct Round { // Experts of a layer that go through the grouped kernels together while a prompt is read.
+        std::size_t table;  // Offset in prompt_tables_.
+        int first, fetches; // In prompt_fetches_.
+    };
+    void load_cached_experts();
+    void settle(); // After a step of up to kMaxDecodeRows tokens.
+    void begin_prompt();
+    void end_prompt();
+    static constexpr int kPromptSlots = 48;
+    bool cached_ = false;
+    rdna4::runtime::ExpertCache cache_;
+    hipStream_t copies_ = nullptr;
+    bool prompt_ = false;
+    std::vector<int> lent_;    // Slots that hold experts of the batch while a prompt is read.
+    std::vector<std::vector<Round>> rounds_;
+    unsigned *prompt_use_ = nullptr, *h_prompt_use_ = nullptr;
+    int* zeros_ = nullptr;     // The slot table of the grouped kernels: none of the experts is on the CPU.
+    std::uint8_t *prompt_plan_ = nullptr, *h_prompt_plan_ = nullptr; // Tables, then fetches.
+    volatile std::int32_t* h_log_ = nullptr;
+    std::int32_t* d_log_ = nullptr;
+    int step_rows_ = 0;
+    std::uint64_t routes_ = 0, misses_ = 0, cached_steps_ = 0;
+
     Options opt_;
     ModelFile model_;
     ExpertPlacement place_;
@@ -389,6 +414,12 @@ float* EngineImpl::upload_f32(const TensorRef& t) {
 
 void EngineImpl::release() {
     if (stream_) (void)hipStreamSynchronize(stream_);
+    if (copies_) (void)hipStreamSynchronize(copies_), (void)hipStreamDestroy(copies_), copies_ = nullptr;
+    cache_.release();
+    if (cached_ && cached_steps_ && (profile_ || std::getenv("MOFU_G4MOE_STATS")))
+        std::fprintf(stderr, "[mofu] gemma4-26b-a4b cache: %llu steps, %.2f of %.0f experts per step came from RAM\n", (unsigned long long)cached_steps_,
+                     double(misses_) / double(cached_steps_), double(routes_) / double(cached_steps_));
+    for (void* p : {(void*)h_prompt_use_, (void*)h_prompt_plan_, (void*)h_log_}) if (p) (void)hipHostFree(p);
     for (const auto& g : graphs_) if (g.exec) (void)hipGraphExecDestroy(g.exec);
     for (void* p : allocations_) (void)hipFree(p);
     allocations_.clear();
@@ -456,6 +487,12 @@ void EngineImpl::load() {
     const auto static_place = place_experts(c, mp.resident, ranking, policy);
     place_ = static_place;
     hybrid_ = !place_.all_resident();
+    if (hybrid_ && opt_.expert_cache && policy == PlacementPolicy::Layer && mp.resident >= std::size_t(4 * kPromptSlots)) {
+        cached_ = cache_.allocate(c.n_layer, c.n_expert, int(mp.resident), c.expert_bytes());
+        if (!cached_)
+            std::fprintf(stderr, "[mofu] gemma4-26b-a4b: Windows gives no pinned RAM for %zu experts, they run on the CPU\n", mp.total - mp.resident);
+        else hybrid_ = false, place_.first_cold_layer = c.n_layer;
+    }
     if (opt_.elastic_kv && hybrid_ && policy == PlacementPolicy::Layer) {
         if (auto plan = elastic_kv_plan(c, opt_.context, mp.resident); plan.enabled()) {
             elastic_experts_ = ElasticExperts(c, plan, ranking);
@@ -466,7 +503,7 @@ void EngineImpl::load() {
     // Every layer before the first CPU expert is GPU-only, so decode can replay those as one graph even in hybrid.
     graph_layers_ = opt_.graph ? place_.first_cold_layer : 0;
     report_.total = std::size_t(c.n_layer) * std::size_t(c.n_expert);
-    report_.placement = placement_name(policy);
+    report_.placement = cached_ ? "cache" : placement_name(policy);
     report_.elastic_kv = elastic_.has_value();
     report_.kv_cap_max = opt_.context;
     refresh_report();
@@ -541,7 +578,19 @@ void EngineImpl::load() {
             L.router_scale = alloc<float>(host.size() * 4);
             HIP_OK(hipMemcpy(L.router_scale, host.data(), host.size() * 4, hipMemcpyHostToDevice));
         }
+        // KV cache (head-major Q8_0, see backends/gemma4). Elastic global layers are bound to the arena above.
+        if (!elastic_ || lc.swa) {
+            L.cap = lc.swa ? int(swa_ring_cap()) : int(opt_.context);
+            const std::size_t vals = std::size_t(lc.n_head_kv) * std::size_t(L.cap) * std::size_t(lc.head_dim);
+            L.v_qs = alloc<int8_t>(vals);
+            L.v_d = alloc<uint16_t>(vals / 32 * 2);
+            if (!lc.k_eq_v) {
+                L.k_qs = alloc<int8_t>(vals);
+                L.k_d = alloc<uint16_t>(vals / 32 * 2);
+            }
+        }
         // Experts.
+        if (cached_) continue;
         const int slots = place_.resident[std::size_t(il)];
         L.slots = slots;
         const bool in_arena = elastic_ && elastic_experts_.contains(il);
@@ -575,17 +624,8 @@ void EngineImpl::load() {
         for (int e = 0; e < c.n_expert; ++e) table[std::size_t(e)] = place_.slot[std::size_t(il)][std::size_t(e)];
         L.table = alloc<int>(table.size() * 4);
         HIP_OK(hipMemcpy(L.table, table.data(), table.size() * 4, hipMemcpyHostToDevice));
-        // KV cache (head-major Q8_0, see backends/gemma4). Elastic global layers are bound to the arena above.
-        if (elastic_ && !lc.swa) continue;
-        L.cap = lc.swa ? int(swa_ring_cap()) : int(opt_.context);
-        const std::size_t vals = std::size_t(lc.n_head_kv) * std::size_t(L.cap) * std::size_t(lc.head_dim);
-        L.v_qs = alloc<int8_t>(vals);
-        L.v_d = alloc<uint16_t>(vals / 32 * 2);
-        if (!lc.k_eq_v) {
-            L.k_qs = alloc<int8_t>(vals);
-            L.k_d = alloc<uint16_t>(vals / 32 * 2);
-        }
     }
+    if (cached_) load_cached_experts();
     HIP_OK(hipStreamSynchronize(stream_));
     std::fclose(file_);
     file_ = nullptr;
@@ -669,7 +709,7 @@ void EngineImpl::load() {
             upload_borrowed(borrowed.size());
         }
     }
-    report_.host_expert_bytes = cpu_.bytes();
+    report_.host_expert_bytes = cached_ ? Bytes(cache_.residency.records()) * c.expert_bytes() : cpu_.bytes();
     report_.cpu_isa = hybrid_ ? cpu::isa_name(cpu_.isa()) : "unused";
     if (hybrid_) {
         int cpu_only = 0;
@@ -689,6 +729,152 @@ void EngineImpl::load() {
                      h_borrowed_ ? "pinned" : "pageable");
     }
     report_.seconds = elapsed_ms(t0) / 1000.0;
+}
+
+// ---- Expert cache ----
+
+void EngineImpl::load_cached_experts() {
+    const auto& c = cfg();
+    auto& places = cache_.residency;
+    const int X = c.n_expert, all = c.n_layer * X;
+    HIP_OK(hipStreamCreateWithFlags(&copies_, hipStreamNonBlocking));
+    std::vector<std::uint8_t*> slots;
+    for (int have = 0; have < places.slots();) {
+        const int n = std::min(64, places.slots() - have);
+        auto* data = alloc<std::uint8_t>(std::size_t(n) * c.expert_bytes());
+        for (int i = 0; i < n; ++i) slots.push_back(data + std::size_t(i) * c.expert_bytes());
+        have += n;
+    }
+    // At first every layer has the same share. What is left of the RAM has copies of experts in VRAM, to have slots to offer.
+    const auto start = place_experts(c, slots.size(), ranking_.empty() ? nullptr : &ranking_, PlacementPolicy::Uniform);
+    int slot = 0, record = 0;
+    for (int e = 0; e < all; ++e) {
+        if (start.slot[std::size_t(e / X)][std::size_t(e % X)] >= 0) places.put(e, slot++);
+        else places.store(e, record++);
+    }
+    for (int s = 0; record < places.records() && s < slot; ++s) {
+        const int e = places.holder(int(std::int64_t(s) * 1009 % slot)); // Spread over the layers.
+        if (places.record(e) < 0) places.store(e, record++);
+    }
+    cache_.start(std::move(slots), copies_);
+    const auto part = [&](int layer, const TensorRef& t, std::size_t bytes, std::size_t at) {
+        const auto each = std::max<std::size_t>(1, (32u << 20) / bytes);
+        for (std::size_t first = 0; first < std::size_t(X); first += each) {
+            const auto n = std::min(each, std::size_t(X) - first);
+            const int side = int(first / each & 1);
+            HIP_OK(hipEventSynchronize(staging_ev_[side]));
+            const auto offset = t.offset + first * bytes;
+#ifdef _WIN32
+            if (_fseeki64(file_, std::int64_t(offset), SEEK_SET) != 0 ||
+#else
+            if (fseeko(file_, off_t(offset), SEEK_SET) != 0 ||
+#endif
+                std::fread(staging_[side], 1, n * bytes, file_) != n * bytes) throw std::runtime_error("short read from " + opt_.model_path);
+            for (std::size_t i = 0; i < n; ++i) {
+                const int e = layer * X + int(first + i);
+                const auto* from = static_cast<const std::uint8_t*>(staging_[side]) + i * bytes;
+                if (places.record(e) >= 0) std::memcpy(cache_.record(places.record(e)) + at, from, bytes);
+                if (places.slot(e) >= 0) HIP_OK(hipMemcpyAsync(cache_.slot(places.slot(e)) + at, from, bytes, hipMemcpyHostToDevice, stream_));
+            }
+            HIP_OK(hipEventRecord(staging_ev_[side], stream_));
+        }
+    };
+    for (int il = 0; il < c.n_layer; ++il) {
+        part(il, model_.layers[std::size_t(il)].gate_up_exps, c.gate_up_bytes(), 0);
+        part(il, model_.layers[std::size_t(il)].down_exps, c.down_bytes(), c.gate_up_bytes());
+    }
+    const std::size_t use_bytes = std::size_t(all) * sizeof(unsigned), log_bytes = std::size_t(c.n_layer) * kMaxDecodeRoutes * sizeof(std::int32_t);
+    const std::size_t plan_bytes = prompt_tables_bytes() + std::size_t(all) * sizeof(gpu::ExpertFetch);
+    prompt_use_ = alloc<unsigned>(use_bytes);
+    zeros_ = alloc<int>(std::size_t(X) * sizeof(int));
+    prompt_plan_ = alloc<std::uint8_t>(plan_bytes);
+    HIP_OK(rdna4::runtime::clear_device(prompt_use_, use_bytes));
+    HIP_OK(rdna4::runtime::clear_device(zeros_, std::size_t(X) * sizeof(int)));
+    HIP_OK(hipHostMalloc((void**)&h_prompt_use_, use_bytes, hipHostMallocDefault));
+    HIP_OK(hipHostMalloc((void**)&h_prompt_plan_, plan_bytes, hipHostMallocDefault));
+    HIP_OK(hipHostMalloc((void**)&h_log_, log_bytes, hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_OK(hipHostGetDevicePointer((void**)&d_log_, (void*)h_log_, 0));
+    cache_.publish(stream_);
+}
+
+void EngineImpl::settle() {
+    if (!cached_ || !step_rows_) return;
+    const int X = cfg().n_expert, K = cfg().n_used, rows = std::exchange(step_rows_, 0);
+    auto& places = cache_.residency;
+    places.next_token(float(rows));
+    for (int il = 0; il < cfg().n_layer; ++il)
+        for (int r = 0; r < rows * K; ++r) {
+            const int e = h_log_[il * kMaxDecodeRoutes + r];
+            if (e < 0 || e >= X) throw std::runtime_error("Gemma 26B A4B: invalid route");
+            places.used(il * X + e);
+            misses_ += places.slot(il * X + e) < 0;
+        }
+    routes_ += std::uint64_t(rows) * std::uint64_t(K) * std::uint64_t(cfg().n_layer);
+    ++cached_steps_;
+    cache_.settle();
+}
+
+// Large batches use most experts of a layer. Those outside VRAM go through slots that are lent for the time of the prompt, as
+// many at once as there are slots, and only the ones the batch needs.
+void EngineImpl::begin_prompt() {
+    if (prompt_) return;
+    if (step_rows_) {
+        HIP_OK(done_.finish(stream_));
+        settle();
+    }
+    const auto& c = cfg();
+    const int X = c.n_expert;
+    auto& places = cache_.residency;
+    lent_ = cache_.free_slots(kPromptSlots);
+    if (int(lent_.size()) < X / 8) throw std::runtime_error("Gemma 26B A4B: no slots to read a prompt with");
+    for (const int slot : lent_) places.vacate(slot);
+    auto* tables = reinterpret_cast<std::uint64_t*>(h_prompt_plan_);
+    auto* fetches = reinterpret_cast<gpu::ExpertFetch*>(h_prompt_plan_ + prompt_tables_bytes());
+    rounds_.assign(std::size_t(c.n_layer), {});
+    std::size_t table = 0;
+    int fetch = 0;
+    for (int il = 0; il < c.n_layer; ++il) {
+        std::vector<int> outside;
+        std::fill_n(tables + table, X, 0);
+        for (int e = 0; e < X; ++e) {
+            const int slot = places.slot(il * X + e);
+            if (slot >= 0) tables[table + std::size_t(e)] = std::uint64_t(cache_.slot(slot));
+            else outside.push_back(e);
+        }
+        for (std::size_t first = 0; first == 0 || first < outside.size(); first += lent_.size()) {
+            if (first) std::fill_n(tables + table, X, 0);
+            const int n = int(std::min(lent_.size(), outside.size() - first));
+            rounds_[std::size_t(il)].push_back({table, fetch, n});
+            for (int i = 0; i < n; ++i) {
+                const int e = outside[first + std::size_t(i)];
+                const auto to = std::uint64_t(cache_.slot(lent_[std::size_t(i)]));
+                fetches[fetch++] = {cache_.home(il * X + e), to, e, 0};
+                tables[table + std::size_t(e)] = to;
+            }
+            table += std::size_t(X);
+        }
+    }
+    HIP_OK(hipMemcpyAsync(prompt_plan_, h_prompt_plan_, prompt_tables_bytes() + std::size_t(fetch) * sizeof(gpu::ExpertFetch), hipMemcpyHostToDevice, stream_));
+    prompt_ = true;
+}
+
+void EngineImpl::end_prompt() {
+    const auto& c = cfg();
+    auto& places = cache_.residency;
+    const std::size_t bytes = std::size_t(places.experts()) * sizeof(unsigned);
+    HIP_OK(hipMemcpyAsync(h_prompt_use_, prompt_use_, bytes, hipMemcpyDeviceToHost, stream_));
+    HIP_OK(hipStreamSynchronize(stream_));
+    HIP_OK(hipMemsetAsync(prompt_use_, 0, bytes, stream_));
+    double rows = 0;
+    for (int e = 0; e < c.n_expert; ++e) rows += h_prompt_use_[e];
+    rows /= c.n_used;
+    // A long prompt says as much as the tokens that uses are remembered for, not more.
+    const float weight = float(std::min(1.0, double(places.kMemory) / std::max(rows, 1.0)));
+    places.next_token(float(rows) * weight);
+    for (int e = 0; e < places.experts(); ++e) if (h_prompt_use_[e]) places.used(e, float(h_prompt_use_[e]) * weight);
+    cache_.improve(std::exchange(lent_, {}));
+    prompt_ = false;
+    cache_.publish(stream_);
 }
 
 void EngineImpl::drop_graphs() {
@@ -875,11 +1061,13 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         const float* next = last ? output_norm_ : layers_[std::size_t(il) + 1].attn_norm;
         block_q8_1* q8_out = last ? nullptr : q8a_;
         float* f32_out = last ? (save_hidden ? d_h_nextn_ : proj_) : nullptr;
-        if (decode && !cpu_layer && !overlap) {
-            gpu::launch_moe_step(st, {x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
+        if (decode && (cached_ || (!cpu_layer && !overlap))) {
+            const gpu::MoeStep step{x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
                                       L.gate, L.up, L.down, L.exp_gate_up, L.exp_down, L.table, L.gate_up_stride, L.down_stride,
                                       L.post1, L.post2, L.post, L.out_scale, next, q8f_, q8p_, q8m_, dact_, rin_, rlog_, wts_,
-                                      mlp_, moe_, ids_, q8_out, f32_out}, moe_parts_, M, c.ff, c.eps);
+                                      mlp_, moe_, ids_, q8_out, f32_out};
+            if (cached_) gpu::launch_moe_step(st, gpu::CachedMoeStep{step, cache_.view(), d_log_, il}, moe_parts_, M, c.ff, c.eps);
+            else gpu::launch_moe_step(st, step, moe_parts_, M, c.ff, c.eps);
             continue;
         }
         gpu::launch_moe_prep(st, x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, q8f_, q8p_, rin_,
@@ -890,7 +1078,8 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             shared_ffn(shared_stream_, L, M);
             HIP_OK(hipEventRecord(ff_done_, shared_stream_));
         }
-        gpu::launch_router_topk(st, rin_, L.router, L.down_scale, rlog_, ids_, wts_, counter_, L.table, groups_,
+        const int* table = cached_ ? zeros_ : L.table;
+        gpu::launch_router_topk(st, rin_, L.router, L.down_scale, rlog_, ids_, wts_, counter_, table, groups_,
                                 M, E, X, K);
         int32_t target_seq = 0;
         if (cpu_layer) {
@@ -905,7 +1094,19 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         // Routed experts resident in VRAM.
         const float* rows = moe_;
         int rows_per_token = 1;
-        if (L.slots == 0) {
+        if (cached_) {
+            gpu::launch_route_build(st, ids_, table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_, prompt_use_ + il * X);
+            const auto* fetches = reinterpret_cast<const gpu::ExpertFetch*>(prompt_plan_ + prompt_tables_bytes());
+            for (const auto& round : rounds_[std::size_t(il)]) {
+                const auto* where = reinterpret_cast<const std::uint64_t*>(prompt_plan_) + round.table;
+                gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.expert_bytes());
+                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr, 2 * EF, E, 0, where, 0);
+                gpu::launch_moe_geglu(st, h_, ids_, table, a_, M * K, EF, where);
+                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, a_, 1, e_, wts_, E, EF, 0, where, c.gate_up_bytes());
+            }
+            rows = e_;
+            rows_per_token = K;
+        } else if (L.slots == 0) {
             // CPU-only layer: no GPU expert launches. The per-route path of launch_combine masks every route
             // (table is all -1) and never reads `rows`, so moe = 0.0f + extra exactly as the zero sum of the
             // skipped kernels would give.
@@ -944,7 +1145,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             }
         }
         if (overlap) HIP_OK(hipStreamWaitEvent(st, ff_done_, 0));
-        gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, L.table, extra, L.post1, L.post2, L.post,
+        gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, table, extra, L.post1, L.post2, L.post,
                             L.out_scale, next, q8_out, f32_out, M, E, c.eps);
     }
     if (want_logits_ && l1 == c.n_layer) {
@@ -1150,6 +1351,7 @@ void EngineImpl::verify_batch(const std::int32_t* tokens, int n, int pos, float*
     HIP_OK(done_.finish(stream_));
     if (logits_all) std::memcpy(logits_all, rows.data(), rows.size_bytes());
     if (staged) *staged = rows;
+    settle();
     if (profile_)
         std::fprintf(stderr, "[mofu] gemma4-26b-a4b verify rows=%d pos=%d %s %.3f ms\n",
                      n, pos, graph ? "graph" : "eager", elapsed_ms(t0));
@@ -1256,6 +1458,15 @@ bool EngineImpl::run_chunk(const std::int32_t* tokens, int M, int pos, bool want
                            std::span<const rdna4::ImageInput> images) {
     const auto& c = cfg();
     ensure_kv(unsigned(pos + M));
+    if (cached_) {
+        if (M > kMaxDecodeRows) begin_prompt();
+        else if (prompt_) end_prompt();
+        else if (step_rows_) { // Of a prompt of a few tokens: nobody has waited for them yet.
+            HIP_OK(done_.finish(stream_));
+            settle();
+        }
+        step_rows_ = M <= kMaxDecodeRows ? M : 0;
+    }
     batch_max_pos_ = std::max(kv_max_pos_, pos + M - 1);
     want_logits_ = want_out;
     int32_t positions[kMaxDecodeRows] = {};
@@ -1335,6 +1546,8 @@ void EngineImpl::forward(const std::int32_t* tokens, int n, int pos, float* logi
     }
     if (logits) read_logits(logits);
     else HIP_OK(done_.finish(stream_));
+    if (prompt_) end_prompt();
+    settle();
     if (profile_)
         std::fprintf(stderr, "[mofu] gemma4-26b-a4b forward rows=%d pos=%d %s %.3f ms\n",
                      n, pos, graph ? "graph" : "eager", elapsed_ms(t0));
@@ -1372,6 +1585,7 @@ bool EngineImpl::forward_compact(std::int32_t token, int pos, const rdna4::Sampl
     k_publish_compact<<<kMaxCompact / 128, 128, 0, stream_>>>(d_compact_, offset, inv_temp, d_compact_host_);
     HIP_OK(hipGetLastError());
     HIP_OK(done_.finish(stream_));
+    settle();
     if (h_compact_->nonfinite) throw std::invalid_argument("sampler requires finite vocabulary logits");
     h_nextn_row_ = 0;
     if (profile_)

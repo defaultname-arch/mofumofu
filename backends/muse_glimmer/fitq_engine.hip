@@ -375,7 +375,7 @@ struct FitqModelState {
 static std::optional<Bytes> available_vram(int ordinal, Bytes reserve) {
     const auto hw = rdna4::hardware();
     for (const auto& g : hw.gpus) {
-        if (g.hip_ordinal == ordinal) return rdna4::gpu_budget(g, reserve);
+        if (g.hip_ordinal == ordinal) return rdna4::planned_budget(g, reserve);
     }
     size_t free_b = 0, total_b = 0;
     if (hipSetDevice(ordinal) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
@@ -1932,6 +1932,8 @@ public:
 
         hip_check(hipStreamSynchronize(up_stream), "finish FITQ uploads");
         hip_check(hipStreamDestroy(up_stream), "destroy upload stream");
+        st->mapped->release();
+        if (st->dfl && st->dfl->mapped) st->dfl->mapped->release();
         state_ = std::move(st);
     }
 

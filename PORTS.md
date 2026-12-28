@@ -1,4 +1,4 @@
-# Native Integration Record · 0.3.3
+# Native Integration Record · 0.3.4
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
@@ -187,6 +187,50 @@ prompt, in front of the reply header (`GenerationRequest::reply_header`).
 
 A second turn behind 4,070 reused tokens began after 128 ms with Qwen4 (71 new tokens) and 309 ms with QFN (52 new tokens).
 
+### Experts outside VRAM (Gemma 4 26B and Inkling-2-Mini on one GPU)
+
+Every layer runs on the GPU. Experts without a slot in VRAM are in pinned RAM, and a decode step never waits for the CPU:
+
+1. Between steps the host offers up to 64 slots (24 of each size for Inkling) with little-used experts that also have a copy in RAM.
+2. The router looks its experts up in a table on the GPU. One that is only in RAM gets the next slot on offer.
+3. The kernels that compute with an expert copy their part of it into the slot first. If no slot is left they read it from RAM.
+4. After the step the host reads which slots were taken and copies the experts that leave next to RAM, on a second stream.
+
+Uses are counted with a memory of 64 tokens. Prompts bring the missing experts over in groups and then keep the ones they used
+most. RAM holds the experts without a slot and 128 more (48 of each size for Inkling). The kernels compute the same as with
+every expert in VRAM. If Windows does not give the pinned RAM, those experts run on the CPU as before.
+`MOFU_G4MOE_CACHE=0` turns the cache off for Gemma, `MOFU_G4MOE_STATS=1` and `MOFU_INKLING_STATS=1` print hit rates.
+Code: `rdna4/runtime/expert_cache.hpp` and `expert_residency.hpp`. Tests: `gemma4moe_cpu`, `planner`, `inkling2_plan_chat`.
+
+### VRAM of other programs (Windows)
+
+HIP and the DXGI budget describe this process only. The planner asks Windows (`D3DKMTQueryStatistics`) for the memory that is
+resident on the GPU and plans with the rest, less 5%: above about 95% in use Windows moves allocations to RAM, and
+every token then waits for PCIe. If the model cannot run in what is left, the plan ignores the other programs and warns.
+
+RX 9070 XT, tokens/s with VRAM held by another program, greedy, same prompts and same text in every column of a row:
+
+| Model | Held | 0.3.3 | 0.3.4 |
+|---|---:|---:|---:|
+| Gemma 4 26B, MTP | 0 GB | 301 | 303 |
+| Gemma 4 26B, MTP | 2 GB | 116 | 282 |
+| Gemma 4 26B, MTP | 5 GB | 71 | 262 |
+| Gemma 4 26B | 5 GB | 57 | 191 |
+| Inkling-2-Mini | 4 GB | 66 | 91 |
+| Qwen4-35B-A3B | 4 GB | 112 | 163 |
+| Qwen3.5-35B-A3B | 4 GB | 74 | 127 |
+
+### RAM
+
+Plans start from the RAM that is free, less a reserve for other programs. Model files are read through a mapping, and its
+pages are given back once the data is in VRAM or in a pinned copy (`rdna4/runtime/file_pages.hpp`). Before, Windows counted
+them as RAM in use: 39 GB instead of 19 GB for Qwen3.5-35B, 19 instead of 3 GB for Inkling-2-Mini, 14 instead of 0.4 GB for
+Muse FITQ.
+
+With too little RAM for a copy of every expert, Qwen3.5 keeps each one in VRAM or in RAM. Experts that will lose their slot
+next are copied to RAM, into the records of experts that will stay in VRAM. Only if both together are too small, the least
+used ones are left to the model file. With 3 GB of VRAM held and 20 GB of RAM free that took Qwen3.5-35B-A3B from 94 to
+125 tokens/s. The plan says how much of a model has no room in memory.
 ### End of a decode step (Gemma 4, Muse-Glimmer, NemoChonk, generic)
 
 These backends wait for a step on a flag in mapped memory (`rdna4/runtime/stream_done.hpp`) instead of

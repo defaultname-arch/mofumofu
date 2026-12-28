@@ -145,7 +145,9 @@ int main(int argc, char** argv) try {
         for(const auto& gpu:h.gpus) {
             std::cout<<"gpu="<<gpu.hip_ordinal<<" name=\""<<gpu.name<<"\" arch="<<gpu.arch
                      <<" pci="<<gpu.pci_bus<<" vram_mib="<<gpu.vram_total/MiB
-                     <<" hip_free_mib="<<gpu.vram_free/MiB<<" driver_version="<<gpu.driver_version;
+                     <<" free_mib="<<unused_vram(gpu)/MiB;
+            if(gpu.vram_others_known) std::cout<<" others_mib="<<gpu.vram_others/MiB;
+            std::cout<<" driver_version="<<gpu.driver_version;
             if(gpu.wddm_known) std::cout<<" wddm_budget_mib="<<gpu.wddm_budget/MiB
                                          <<" wddm_usage_mib="<<gpu.wddm_usage/MiB;
             else std::cout<<" wddm_budget=unknown wddm_usage=unknown";

@@ -690,7 +690,8 @@ __global__ __launch_bounds__(256) void k_candidates(const float* __restrict__ lo
 __global__ __launch_bounds__(128) void k_route(const float* __restrict__ w, const float* __restrict__ bias,
                                                const float* __restrict__ x, float* __restrict__ logits,
                                                std::uint32_t* __restrict__ counter, std::int32_t* __restrict__ ids,
-                                               float* __restrict__ weights, float scale, RouteHost* host, std::uint32_t sequence) {
+                                               float* __restrict__ weights, float scale, RouteHost* host, std::uint32_t sequence,
+                                               const RouteCache cache) {
     __shared__ bool last;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, e = blockIdx.x * 4 + wave;
     const float* row = w + std::size_t(e) * kHidden + lane * 4;
@@ -711,7 +712,16 @@ __global__ __launch_bounds__(128) void k_route(const float* __restrict__ w, cons
     __syncthreads();
     if (!last) return;
     __threadfence();
-    if (!wave) choose(logits, bias, scale, ids, weights, host ? host->ids : nullptr);
+    if (!wave) choose(logits, bias, scale, ids, weights, host ? host->ids : cache.log);
+    if (cache.picks) {
+        if (cache.first && !threadIdx.x) *cache.view.taken = 0;
+        __syncthreads();
+        if (threadIdx.x < kActive) {
+            ExpertPick pick;
+            runtime::find_expert(cache.view, cache.layer, ids[threadIdx.x], pick.record, pick.from);
+            cache.picks[threadIdx.x] = pick;
+        }
+    }
     if (host) for (int i = threadIdx.x; i < kHidden; i += 128) host->x[i] = x[i];
     __syncthreads();
     if (!threadIdx.x) {
@@ -732,10 +742,18 @@ template<bool Nvfp4> __global__ __launch_bounds__(kExpertWaves * 32) void k_expe
     MOFU_IK_EXACT
     const int k = blockIdx.y, lane = threadIdx.x & 31, from = (blockIdx.x * kExpertWaves + int(threadIdx.x >> 5)) * kPairs;
     const int e = a.ids[k];
-    const std::uint8_t* w = a.refs[e].gate_up;
-    if (!w) return;
     constexpr int Steps = Nvfp4 ? 9 : 18, Words = Nvfp4 ? 8 : 4;
     constexpr std::size_t kRow = Nvfp4 ? kHidden / 64 * 36 : kHidden / 32 * 34;
+    const std::uint8_t* w;
+    if (a.picks) {
+        const ExpertPick pick = a.picks[k];
+        constexpr int kPart = kExpertWaves * kPairs * kRow;
+        runtime::fetch(pick.record, pick.from, std::size_t(blockIdx.x) * kPart, kPart);
+        runtime::fetch(pick.record, pick.from, kFf * kRow + std::size_t(blockIdx.x) * kPart, kPart);
+        if (pick.from) __syncthreads();
+        w = pick.record;
+    } else w = a.refs[e].gate_up;
+    if (!w) return;
     float x[Steps][Words];
     if constexpr (Nvfp4) lanes_nvfp4<kHidden / 64>(in, x);
     else lanes_q8(in, x);
@@ -759,10 +777,18 @@ template<bool Nvfp4> __global__ __launch_bounds__(kExpertWaves * 32) void k_expe
     MOFU_IK_EXACT
     const int k = blockIdx.y, lane = threadIdx.x & 31, from = (blockIdx.x * kExpertWaves + int(threadIdx.x >> 5)) * kDownRows;
     const int e = a.ids[k];
-    const std::uint8_t* w = a.refs[e].down;
-    if (!w) return;
     constexpr int Steps = Nvfp4 ? 5 : 9, Words = Nvfp4 ? 8 : 4;
     constexpr std::size_t kRow = Nvfp4 ? kFf / 64 * 36 : kFf / 32 * 34;
+    const std::uint8_t* w;
+    if (a.picks) {
+        const ExpertPick pick = a.picks[k];
+        constexpr std::size_t kDownAt = 2 * kFf * std::size_t(Nvfp4 ? kHidden / 64 * 36 : kHidden / 32 * 34);
+        constexpr int kPart = kExpertWaves * kDownRows * kRow;
+        runtime::fetch(pick.record, pick.from, kDownAt + std::size_t(blockIdx.x) * kPart, kPart);
+        if (pick.from) __syncthreads();
+        w = pick.record + kDownAt;
+    } else w = a.refs[e].down;
+    if (!w) return;
     float x[Steps][Words];
     if constexpr (Nvfp4) lanes_nvfp4<kFf / 64>(hidden + k * kFf, x);
     else lanes_q8(hidden + k * kFf, x);
@@ -836,8 +862,8 @@ void launch_attention(hipStream_t s, const AttentionArgs& a, float* partial, std
     else k_attention<false><<<grid, 96, 0, s>>>(a, partial, counters, out);
 }
 void launch_route(hipStream_t s, const float* w, const float* bias, const float* x, float* logits, std::uint32_t* counter,
-                  std::int32_t* ids, float* weights, float scale, RouteHost* host, std::uint32_t sequence) {
-    k_route<<<kExperts / 4, 128, 0, s>>>(w, bias, x, logits, counter, ids, weights, scale, host, sequence);
+                  std::int32_t* ids, float* weights, float scale, RouteHost* host, std::uint32_t sequence, const RouteCache& cache) {
+    k_route<<<kExperts / 4, 128, 0, s>>>(w, bias, x, logits, counter, ids, weights, scale, host, sequence, cache);
 }
 void launch_expert_up(hipStream_t s, const ExpertArgs& a, const float* x, float* hidden) {
     const dim3 grid(kFf / (kExpertWaves * kPairs), kActive);

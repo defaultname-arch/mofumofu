@@ -1,6 +1,7 @@
 #include <rdna4/plan.hpp>
 
 #include "../backends/gemma4moe/budget.hpp"
+#include <rdna4/runtime/expert_residency.hpp>
 #include "../backends/inkling2/config.hpp"
 #include "../backends/muse_glimmer/fitq_model.hpp"
 #include "../backends/muse_glimmer/kv_q8.hpp"
@@ -168,15 +169,16 @@ std::optional<Bytes> display_reserve_override() {
     return std::clamp<Bytes>(mib, 256, 8192) * MiB;
 }
 
-// Live DXGI WDDM budget and usage are already subtracted in gpu_budget(), so a display GPU with a known
-// budget only needs desktop compositing headroom (1 GiB, or measured DWM + 512 MiB). Without DXGI the
-// planner cannot see desktop usage and keeps the conservative 3 GiB floor.
+// If the VRAM use of other programs is unknown, a display GPU keeps 1 GiB for the desktop (or measured DWM + 512 MiB),
+// and 3 GiB if there is no DXGI budget either.
 bool display_budget_live(const GpuInfo& gpu) { return gpu.wddm_known && gpu.wddm_budget > 0; }
 
 Bytes display_reserve(const GpuInfo& gpu, const UserRequest& u) {
     if (!gpu.drives_display) return 0;
     if (const auto forced = display_reserve_override()) return *forced;
     const auto dwm = u.dwm_bytes.find(gpu.hip_ordinal);
+    // gpu_budget() leaves out what the desktop and other programs use now. This is for what they open later.
+    if (gpu.vram_others_known) return GiB;
     const Bytes observed = dwm == u.dwm_bytes.end() ? 0 : std::min(dwm->second, gpu.vram_total);
     const Bytes floor = display_budget_live(gpu) ? GiB : 3 * GiB;
     return std::max(floor, observed + 512 * MiB);
@@ -187,8 +189,12 @@ void add_gpu(PlacementBudget& b, const GpuInfo& gpu, const UserRequest& u, Bytes
     reserve = (reserve + MiB - 1) / MiB * MiB;
     b.gpu_ids.push_back(gpu.hip_ordinal);
     const auto net = gpu_budget(gpu, reserve + driver_margin);
-    b.gpu_available.push_back(std::min(net, u.gpu_limit.value_or(net)));
-    b.gpu_reserve.push_back(reserve);
+    const auto available = std::min(net, u.gpu_limit.value_or(net));
+    b.gpu_available.push_back(available);
+    // The engines take what HIP calls free, which includes the memory of other programs, less this.
+    if (gpu.vram_others_known) reserve += gpu.vram_others;
+    if (u.gpu_limit && available < net) reserve = std::max(reserve, remaining(gpu.vram_free, available));
+    b.gpu_reserve.push_back((reserve + MiB - 1) / MiB * MiB);
     b.gpu_weights.push_back(0);
     b.gpu_kv.push_back(0);
     b.gpu_scratch.push_back(0);
@@ -206,7 +212,8 @@ std::filesystem::path expert_profile(const WeightIndex& w) {
 }
 
 // Gemma 26B A4B: one GPU. Dense weights, KV and scratch must fit; routed experts fill the remaining VRAM and the
-// rest (display card, long context, --vram-limit) stays in host RAM for the CPU expert path.
+// rest (display card, long context, --vram-limit) stays in pinned RAM and moves in when used. Without the RAM for that
+// it runs on the CPU.
 void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProfile& h,
                     const std::vector<const GpuInfo*>& devices) {
     auto& n = out.needs;
@@ -257,10 +264,19 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
     b.gpu_kv[0] = mem.kv;
     b.gpu_scratch[0] = mem.scratch + draft_scratch;
     b.host_reserve = std::max(4 * GiB, h.total_ram / 8);
+    const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
+    const auto shared = gpu->wddm_shared_known && h.total_ram
+                            ? Bytes(double(remaining(gpu->wddm_shared_budget, gpu->wddm_shared_usage)) * double(ram) / double(h.total_ram))
+                            : default_mappable(ram);
     b.host_weights = mem.experts_host;
     b.host_pinned = Bytes(p.max_batch) * Bytes(cfg.n_embd) * 4 * 3 + Bytes(cfg.n_vocab) * 4;
     const auto available = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
     const auto host_room = remaining(std::min(available, u.host_limit.value_or(available)), b.host_reserve);
+    if (p.hybrid) {
+        const auto records = Bytes(runtime::ExpertResidency::records_for(int(mem.total), int(mem.resident))) * cfg.expert_bytes();
+        p.cache = records + b.host_pinned <= std::min(host_room, remaining(shared, 1536 * MiB));
+        if (p.cache) p.expert_host_bytes = mem.experts_host = b.host_weights = records, b.host_pinned += records;
+    }
     out.shortfall = mem.fits ? 0 : remaining(mem.dense + mem.kv + mem.scratch + Bytes(cfg.n_layer) * cfg.expert_bytes(),
                                              p.vram_budget);
     out.shortfall += remaining(p.draft_vram_bytes, b.gpu_available[0]);
@@ -271,6 +287,10 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
     if (!p.hybrid)
         out.rationale.emplace_back("Gemma 26B A4B fits one GPU: all " + std::to_string(mem.total) +
                                    " routed experts are VRAM-resident; decode replays a HIP graph.");
+    else if (p.cache)
+        out.rationale.emplace_back("Gemma 26B A4B: " + std::to_string(mem.resident) + " of " + std::to_string(mem.total) +
+                                   " routed experts in VRAM, those used most. The others are in pinned RAM (" +
+                                   std::to_string((mem.experts_host + MiB - 1) / MiB) + " MiB) and move in when a token needs them.");
     else
         out.rationale.emplace_back("Gemma 26B A4B hybrid: " + std::to_string(mem.resident) + " of " +
                                    std::to_string(mem.total) + " routed experts in VRAM, " +
@@ -1156,6 +1176,13 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
         if (p.expert_pin_bytes)
             out.rationale.emplace_back("Up to " + std::to_string(p.expert_pin_bytes / MiB) + " MiB of experts are also pinned in RAM for long inputs.");
     }
+    // Every expert outside VRAM is in RAM once, as a pinned copy or in the file cache.
+    {
+        const auto free = remaining(std::min(h.available_ram, u.host_limit ? remaining(h.available_ram, h.total_ram - ram) : h.available_ram), 4 * GiB);
+        const auto absent = remaining(cold + 3 * GiB, free);
+        if (!out.shortfall && absent >= GiB)
+            out.rationale.emplace_back("About " + std::to_string((absent + GiB / 2) / GiB) + " GiB of experts have no room in memory. Steps that need one read it from the model file.");
+    }
     out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
     out.host_weights = cold + (n.mapped > n.experts ? n.mapped - n.experts : 0);
     out.runnable = !out.shortfall;
@@ -1304,13 +1331,36 @@ void plan_inkling2(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
                                    (cells >= 1024 ? "--ctx " + std::to_string(cells / 1024 * 1024) + " would fit." : std::string("No context fits.")));
     }
 
-    // The model file stays mapped. RAM has to hold the pages in use: the embedding and every expert that is not pinned.
+    // One GPU gets the experts outside VRAM from pinned RAM, if there is enough and each size has some slots.
+    if (!dual && p.ranks[0].cached_layers && (p.ranks[0].pinned_layers | p.ranks[0].cached_layers) == (1u << cfg.layers) - 1) {
+        const auto& r = p.ranks[0];
+        Bytes records = 0;
+        bool slots = true;
+        for (const bool nvfp4 : {true, false}) {
+            int experts = 0;
+            for (unsigned l = 0; l < cfg.layers; ++l)
+                if (r.cached_layers >> l & 1 && (sizes.per_expert[l] == n.per_expert) == nvfp4) experts += int(cfg.experts);
+            if (!experts) continue;
+            const int held = int(nvfp4 ? r.nvfp4_slots : r.q8_slots);
+            slots &= held >= 64;
+            records += Bytes(runtime::ExpertResidency::records_for(experts, held, 24)) * (nvfp4 ? n.per_expert : n.max_expert);
+        }
+        const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
+        const auto shared = devices[0]->wddm_shared_known && h.total_ram
+                                ? Bytes(double(remaining(devices[0]->wddm_shared_budget, devices[0]->wddm_shared_usage)) * double(ram) / double(h.total_ram))
+                                : default_mappable(ram);
+        const auto free = std::min(h.available_ram, u.host_limit.value_or(h.available_ram));
+        p.gpu_cache = slots && records + staging <= std::min(remaining(shared, 1536 * MiB), remaining(free, 4 * GiB + sizes.embedding));
+        if (p.gpu_cache) p.host_expert_bytes = records;
+    }
+
+    // The model file stays mapped. RAM has to hold the pages in use: the embedding and every expert that is not in VRAM.
     b.host_reserve = 12 * GiB;
     b.host_weights = sizes.embedding + p.host_expert_bytes;
-    b.host_pinned = staging;
+    b.host_pinned = staging + (p.gpu_cache ? p.host_expert_bytes : 0);
     b.host_mapped = w.bytes;
     const auto free_ram = std::min(h.available_ram, u.host_limit.value_or(h.available_ram));
-    if (const auto missing = remaining(b.host_weights + b.host_pinned + b.host_reserve, free_ram)) {
+    if (const auto missing = remaining(b.host_weights + staging + b.host_reserve, free_ram)) {
         out.shortfall += missing;
         out.rationale.emplace_back("RAM is short by " + std::to_string((missing + MiB - 1) / MiB) +
                                    " MiB: experts outside VRAM have to stay in memory, with 12 GiB left for everything else.");
@@ -1336,6 +1386,8 @@ void plan_inkling2(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
         if (r.cached_layers && core_resident)
             out.rationale.emplace_back("GPU " + std::to_string(r.gpu) + ": " + std::to_string(r.nvfp4_slots) + " NVFP4 and " +
                                        std::to_string(r.q8_slots) + " Q8_0 cache slots follow the experts in use of the other layers.");
+    if (p.gpu_cache) out.rationale.emplace_back("Experts outside VRAM are in pinned RAM (" + std::to_string(p.host_expert_bytes / MiB) + " MiB) and move in when a token needs them.");
+    else if (p.ranks[0].cached_layers) out.rationale.emplace_back("Experts outside VRAM run on the CPU.");
     if (dual) out.rationale.emplace_back("Layers 0-17 run on the first GPU, layers 18-23 and the output matrix on the second.");
     out.rationale.emplace_back(p.kv_q8 ? "Keys and values are stored in Q8_0, about half the size of FP16 (MOFU_INKLING_KV_Q8=0)."
                                        : "Keys and values are stored in FP16.");
@@ -1364,6 +1416,10 @@ PlacementPlan plan_for_devices(const PlacementPlan& proto, const HardwareProfile
     else {
         out.rationale.emplace_back("GPU budgets use the lesser of HIP free VRAM and WDDM budget minus usage, "
                                    "less 256 MiB driver headroom and the per-GPU reserves.");
+        for (const auto* g : devices)
+            if (g->vram_others_known && g->vram_others >= 256 * MiB)
+                out.rationale.emplace_back("GPU " + std::to_string(g->hip_ordinal) + ": other programs use " +
+                                           std::to_string(g->vram_others / MiB) + " MiB of VRAM, which is left to them.");
         const auto forced = display_reserve_override();
         for (const auto* g : devices) {
             if (!g->drives_display) continue;
@@ -1371,6 +1427,8 @@ PlacementPlan plan_for_devices(const PlacementPlan& proto, const HardwareProfile
             const auto reserve = std::to_string(display_reserve(*g, u) / MiB) + " MiB";
             if (forced)
                 out.rationale.emplace_back(gpu_id + ": MOFU_DISPLAY_RESERVE_MIB reserves " + reserve + ".");
+            else if (g->vram_others_known)
+                out.rationale.emplace_back(gpu_id + ": reserving " + reserve + " for windows that open later.");
             else if (display_budget_live(*g))
                 out.rationale.emplace_back(gpu_id + ": live DXGI WDDM budget/usage already cover the desktop; reserving " +
                                            reserve + " compositing headroom (1 GiB floor, or DWM + 512 MiB).");
@@ -1397,8 +1455,9 @@ std::vector<int> recommended_gpu_order(const HardwareProfile& h, const Calibrati
     return order;
 }
 
-PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, const WeightIndex& w,
-                        const UserRequest& u) {
+namespace {
+PlacementPlan choose_plan(const HardwareProfile& h, const CalibrationProfile* c, const WeightIndex& w,
+                          const UserRequest& u) {
     if (u.muse_ratio_small && !valid_split_ratio(*u.muse_ratio_small))
         throw std::invalid_argument("dense split ratio must be in [0.20, 0.50]");
     if (u.context > max_context(w)) throw std::invalid_argument(context_too_long(w, u.context));
@@ -1466,5 +1525,23 @@ PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, c
         " because the initial selection did not fit" +
         (first.shortfall ? " (short by " + std::to_string((first.shortfall + MiB - 1) / MiB) + " MiB)." : std::string(".")));
     return std::move(*best);
+}
+} // namespace
+
+PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, const WeightIndex& w,
+                        const UserRequest& u) {
+    auto plan = choose_plan(h, c, w, u);
+    Bytes others = 0;
+    for (const auto& gpu : h.gpus)
+        if (gpu.vram_others_known) others = std::max(others, gpu.vram_others);
+    if (plan.runnable || others < 512 * MiB) return plan;
+    // Other programs have so much VRAM that the model does not fit beside them. Windows can still move theirs to RAM.
+    auto alone = h;
+    for (auto& gpu : alone.gpus) gpu.vram_others_known = false;
+    auto crowded = choose_plan(alone, c, w, u);
+    if (!crowded.runnable) return plan;
+    crowded.rationale.insert(crowded.rationale.begin(), "Other programs use up to " + std::to_string(others / MiB) +
+        " MiB of VRAM on one GPU, and the model does not fit beside them. It is loaded anyway and may be slow until they are closed.");
+    return crowded;
 }
 } // namespace rdna4

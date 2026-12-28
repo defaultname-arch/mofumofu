@@ -12,6 +12,7 @@
 #include "../backends/gemma4/gguf.hpp"
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/runtime/elastic_kv.hpp>
+#include <rdna4/runtime/expert_residency.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1058,6 +1059,58 @@ void test_cpu() {
     std::cout << "cpu: Q4_0 x Q8_0 tables bit-identical to scalar (" << isas.size()
               << " ISAs), exact vs integer reference, expert FFN thread-count independent\n";
 }
+// Tokens with a random but skewed choice of experts, against the rules of the GPU: it may only take slots on offer, and an
+// expert that loses its slot has to be in RAM.
+void test_expert_residency() {
+    using rdna4::runtime::ExpertResidency;
+    constexpr int kAll = 300, kSlots = 200, kSpares = 16, kRecords = kAll - kSlots + 2 * kSpares;
+    ExpertResidency r(kAll, kSlots, kRecords);
+    bool refused = false;
+    try { ExpertResidency(kAll, kSlots, kAll - kSlots - 1); } catch (const std::invalid_argument&) { refused = true; }
+    REQUIRE(refused);
+    for (int e = 0; e < kSlots; ++e) r.put(e, e);
+    for (int e = kSlots; e < kAll; ++e) r.store(e, e - kSlots);
+    const auto check = [&] {
+        for (int e = 0; e < kAll; ++e) {
+            REQUIRE(r.slot(e) >= 0 || r.record(e) >= 0);
+            REQUIRE(r.slot(e) < 0 || r.holder(r.slot(e)) == e);
+        }
+    };
+    check();
+    std::mt19937 random(7);
+    int early = 0, late = 0;
+    for (int token = 0; token < 4000; ++token) {
+        const auto cold = r.coldest(2 * kSpares);
+        REQUIRE(cold.size() == 2 * kSpares && std::ranges::is_sorted(cold, {}, [&](int s) { return r.use(r.holder(s)); }));
+        const auto copies = r.copies(cold, 8);
+        for (const auto& c : copies) {
+            REQUIRE(r.holder(c.slot) == c.expert && r.record(c.expert) < 0 && c.record >= 0 && c.record < kRecords);
+            r.store(c.expert, c.record);
+        }
+        check();
+        std::vector<int> offers;
+        for (const int s : cold) if (int(offers.size()) < kSpares && r.record(r.holder(s)) >= 0) offers.push_back(s);
+        REQUIRE(token < 8 || int(offers.size()) == kSpares);
+        r.next_token();
+        std::size_t next = 0;
+        for (int k = 0; k < 6; ++k) { // Mostly experts 180 to 280, half of which had no slot at first.
+            const int e = random() % 10 ? 180 + int(random() % 100) : int(random() % kAll);
+            r.used(e);
+            if (r.slot(e) >= 0) continue;
+            ++(token < 200 ? early : late);
+            if (next < offers.size()) r.put(e, offers[next++]);
+        }
+        check();
+    }
+    REQUIRE(late * 200 < early * 3800 / 2); // Misses per token fall.
+    const auto wanted = r.wanted(10);
+    REQUIRE(wanted.size() == 10 && std::ranges::is_sorted(wanted, std::greater{}, [&](int e) { return r.use(e); }));
+    const int slot = r.coldest(1).front(), gone = r.holder(slot);
+    if (r.record(gone) < 0) r.store(gone, r.copies({slot}, 1).front().record);
+    r.vacate(slot);
+    REQUIRE(r.slot(gone) < 0 && r.record(gone) >= 0 && r.holder(slot) < 0);
+    std::cout << "cache: experts always have a place, only offered slots move, misses fall\n";
+}
 } // namespace
 
 int main() try {
@@ -1068,6 +1121,7 @@ int main() try {
     test_swa_prefix();
     test_partition();
     test_placement();
+    test_expert_residency();
     test_elastic_tiers();
     test_elastic_repack();
     test_elastic_lifecycle();

@@ -55,6 +55,7 @@ struct LayerWeights {
     const std::uint8_t *up_file{}, *down_file{};
     std::array<float, kExperts> up_scale_host{}, down_scale_host{};
     std::array<float, kExperts> use{};         // Running mean of the uses per token.
+    int cache_layer = -1;                      // In Rank::cache.
     Bytes up_bytes() const { return nvfp4 ? Bytes(2 * kFf) * (kHidden / 64 * 36) : Bytes(2 * kFf) * (kHidden / 32 * 34); }
     Bytes down_bytes() const { return nvfp4 ? Bytes(kHidden) * (kFf / 64 * 36) : Bytes(kHidden) * (kFf / 32 * 34); }
     Bytes pair_bytes() const { return up_bytes() + down_bytes(); }
@@ -88,6 +89,10 @@ struct Rank : ChunkRows {
     std::array<LayerWeights, kLayers> layers;
     std::array<SlotState, kVisits> slots;
     std::vector<CacheSlot> expert_slots[2]; // NVFP4, Q8_0
+    runtime::ExpertCache cache[2];           // The same slots, if the GPU gets experts from pinned RAM itself.
+    std::vector<int> lent[2];                // Its slots whose memory a long prompt uses.
+    bool own_cache = false;
+    ExpertPick* picks{};
     const float *output_norm{}, *output_query{};
     const std::uint8_t* head{};
     // Scratch of an attention batch or of a decode step.
@@ -139,6 +144,7 @@ public:
         workers = std::make_unique<Workers>(std::clamp(options_.cpu.threads ? options_.cpu.threads : options_.inference.threads, 1u, 16u), options_.cpu.cpu_set);
         for (int i = 0; i < 2; ++i) staging[i].allocate(stage_bytes());
         for (const auto& r : plan.ranks) load(r);
+        for (const auto& f : files_) f->release();
         for (const auto& r : ranks) touch(*r);
         for (auto& e : embedding) e.allocate(std::size_t(std::max(chunk, ranks.front()->lent_rows)) * kHidden);
         embedding_rows_ = bytes_of("token_embd.weight");
@@ -224,7 +230,7 @@ private:
         constexpr std::size_t part = 2 << 20, page = 4096;
         for (int i = r.first; i < r.last; ++i) {
             const auto& l = r.layers[i];
-            if (l.resident) continue;
+            if (l.resident || r.own_cache) continue;
             const std::pair<const std::uint8_t*, std::size_t> ranges[] = {{l.up_file, l.up_bytes() * kExperts}, {l.down_file, l.down_bytes() * kExperts}};
             for (const auto& [data, bytes] : ranges)
                 workers->run((bytes + part - 1) / part, [&](std::size_t p) {
@@ -269,11 +275,14 @@ private:
         for (const bool nvfp4 : {true, false})
             for (unsigned i = 0; i < (nvfp4 ? p.nvfp4_slots : p.q8_slots); ++i)
                 r.expert_slots[nvfp4 ? 0 : 1].push_back({r.experts.take(slot_bytes(nvfp4))});
-        fill_slots(r);
+        r.own_cache = r.cached && options_.plan.gpu_cache && allocate_cache(r);
+        if (r.own_cache) fill_cache(r);
+        else fill_slots(r);
         for (int i = r.first; i < r.last; ++i)
             check(hipMemcpyAsync(r.layers[i].refs, r.layers[i].host_refs.data(), sizeof(r.layers[i].host_refs), hipMemcpyHostToDevice, r.copies),
                   "upload the expert table");
         check(hipStreamSynchronize(r.copies), "upload the weights");
+        for (auto& cache : r.cache) if (cache) cache.publish(r.stream);
 
         allocate_caches(r);
         allocate_work(r, p);
@@ -329,6 +338,66 @@ private:
         for (int e = 0; e < kExperts; ++e) l.host_refs[e] = {up + e * l.up_bytes(), down + e * l.down_bytes()};
     }
 
+    static constexpr int kSpares = 24; // Slots of each size on offer in one token.
+    static constexpr int kLeastSlots = 64;
+    bool allocate_cache(Rank& r) {
+        for (int kind = 0; kind < 2; ++kind) {
+            int layers = 0;
+            for (int i = r.first; i < r.last; ++i)
+                if (auto& l = r.layers[i]; !l.resident && l.nvfp4 == (kind == 0)) l.cache_layer = layers++;
+            const int slots = int(r.expert_slots[kind].size());
+            if (!layers) continue;
+            if (slots < kLeastSlots || !r.cache[kind].allocate(layers, kExperts, slots, slot_bytes(kind == 0), kSpares)) {
+                for (auto& cache : r.cache) cache.release();
+                std::fprintf(stderr, "[inkling2] no pinned RAM for the experts outside VRAM, they run on the CPU\n");
+                return false;
+            }
+        }
+        return true;
+    }
+    // Every layer gets the same share of the slots. The rest goes to pinned RAM, and copies of a few that are in VRAM.
+    void fill_cache(Rank& r) {
+        for (int kind = 0; kind < 2; ++kind) {
+            auto& cache = r.cache[kind];
+            std::vector<LayerWeights*> layers;
+            for (int i = r.first; i < r.last; ++i) if (auto& l = r.layers[i]; !l.resident && l.nvfp4 == (kind == 0)) layers.push_back(&l);
+            if (layers.empty()) continue;
+            auto& places = cache.residency;
+            std::vector<std::uint8_t*> slots;
+            for (const auto& slot : r.expert_slots[kind]) slots.push_back(slot.data);
+            const int count = int(layers.size()), held = int(slots.size());
+            cache.start(std::move(slots), r.copies);
+            for (int n = 0; n < places.experts(); ++n) {
+                const int layer = n % count, expert = n / count, index = layer * kExperts + expert;
+                const auto& l = *layers[std::size_t(layer)];
+                if (n < held) {
+                    places.put(index, n);
+                    upload(r, cache.slot(n), l.up_file + expert * l.up_bytes(), l.up_bytes());
+                    upload(r, cache.slot(n) + l.up_bytes(), l.down_file + expert * l.down_bytes(), l.down_bytes());
+                }
+                const int record = n < held ? n < places.records() - (places.experts() - held) ? n + places.experts() - held : -1 : n - held;
+                if (record < 0) continue;
+                places.store(index, record);
+                workers->copy(cache.record(record), l.up_file + expert * l.up_bytes(), l.up_bytes());
+                workers->copy(cache.record(record) + l.up_bytes(), l.down_file + expert * l.down_bytes(), l.down_bytes());
+            }
+            sync_refs(r);
+        }
+    }
+public:
+    // The table of the grouped kernels, from the places of the cache.
+    static void sync_refs(Rank& r) {
+        for (int i = r.first; i < r.last; ++i) {
+            auto& l = r.layers[i];
+            if (l.cache_layer < 0) continue;
+            const auto& cache = r.cache[l.nvfp4 ? 0 : 1];
+            for (int e = 0; e < kExperts; ++e) {
+                const int slot = cache.residency.slot(l.cache_layer * kExperts + e);
+                l.host_refs[e] = slot >= 0 ? ExpertRef{cache.slot(slot), cache.slot(slot) + l.up_bytes()} : ExpertRef{};
+            }
+        }
+    }
+private:
     // Nothing is known about the use of the experts yet, so every layer gets the same share. The first prompt changes that.
     void fill_slots(Rank& r) {
         for (int kind = 0; kind < 2; ++kind) {
@@ -412,6 +481,7 @@ private:
         };
         const Bytes B = batch, H = kHidden;
         take(r.projected, B * H);
+        take(r.picks, kActive);
         // The controllers of Q, K and V run before the projections and the one of the experts after them: shared memory.
         const auto share = [&](std::uint8_t* base) {
             Bytes at = 0, most = 0;
@@ -513,6 +583,7 @@ public:
     InklingSession(std::shared_ptr<Model> model, std::uint32_t context) : model_(std::move(model)), context_(context), c_(model_->config()) {
         model_->busy = true;
         route_host_.allocate(1);
+        route_log_.allocate(kSchedule.size() * kActive);
         cold_rows_.allocate(std::size_t(kActive) * kHidden);
         best_host_.allocate(2);
         logits_host_.allocate(c_.vocab_size);
@@ -547,7 +618,13 @@ public:
             r->use();
             check(hipMemsetAsync(r->histories.data(), 0, r->histories.size(), r->stream), "clear the convolution inputs");
         }
-        for (auto& r : model_->ranks) static_cast<ChunkRows&>(*r) = r->usual; // After a failed prompt.
+        for (auto& r : model_->ranks) { // After a failed prompt.
+            static_cast<ChunkRows&>(*r) = r->usual;
+            if (r->lent[0].empty() && r->lent[1].empty()) continue;
+            r->use();
+            check(hipStreamSynchronize(r->stream), "stop the prompt");
+            adapt_cache(*r);
+        }
         position_ = 0;
         ring_written_ = history_written_ = 0;
         checkpoints_.clear();
@@ -836,7 +913,25 @@ private:
         if (!logits) check(out().done.finish(out().stream), "run the model");
         position_ += 1;
         for (auto& r : model_->ranks) finish_profile(*r);
-        if (adapt_) adapt(false);
+        if (in().own_cache) settle_cache(in());
+        else if (adapt_) adapt(false);
+    }
+    void settle_cache(Rank& r) {
+        r.use();
+        for (auto& cache : r.cache) if (cache) cache.residency.next_token();
+        for (std::size_t i = 0; i < kSchedule.size(); ++i) {
+            const auto& l = r.layers[kSchedule[i].physical];
+            if (l.cache_layer < 0) continue;
+            auto& places = r.cache[l.nvfp4 ? 0 : 1].residency;
+            for (int k = 0; k < kActive; ++k) {
+                const int e = route_log_[i * kActive + std::size_t(k)];
+                if (e < 0 || e >= kExperts) throw std::runtime_error("Inkling-2-Mini: invalid route");
+                places.used(l.cache_layer * kExperts + e);
+                cold_ += places.slot(l.cache_layer * kExperts + e) < 0;
+            }
+            routed_ += kActive;
+        }
+        for (auto& cache : r.cache) if (cache) cache.settle();
     }
 
     void decode_visits(Rank& r, int position, bool logits, bool send) {
@@ -844,6 +939,7 @@ private:
         const LayerWeights* last = nullptr; // Its experts are done, but not added to the state yet.
         int last_slot = 0;
         std::uint32_t cold = 0;
+        bool started[2] = {};
         const auto add_experts = [&](StateArgs& a) {
             a.base = r.after;
             a.routes = r.routes;
@@ -895,11 +991,17 @@ private:
             control_scratch(r, e);
             launch_state(s, e, 1);
             r.profile.mark(s, v.pass ? "state+control" : "state");
-            auto* host = l.resident ? nullptr : route_host_.device();
+            auto* host = l.resident || r.own_cache ? nullptr : route_host_.device();
+            RouteCache cache;
+            if (l.cache_layer >= 0) {
+                const int kind = l.nvfp4 ? 0 : 1;
+                cache = {r.cache[kind].view(), r.picks, route_log_.device() + (&v - kSchedule.data()) * kActive, l.cache_layer, !std::exchange(started[kind], true)};
+            }
             launch_route(s, l.router, l.router_bias, r.ffn_in, r.router_logits, r.counters + 32, r.ids, r.route_weights,
-                         c_.expert_scale, host, ++route_sequence_);
+                         c_.expert_scale, host, ++route_sequence_, cache);
             r.profile.mark(s, "router");
-            const auto args = expert_args(r, l);
+            auto args = expert_args(r, l);
+            if (cache.picks) args.picks = cache.picks;
             launch_expert_up(s, args, r.ffn_in, r.hidden);
             r.profile.mark(s, l.nvfp4 ? "expert up" : "expert up q8");
             launch_expert_down(s, args, r.hidden, r.routes);
@@ -1032,7 +1134,16 @@ private:
         // Chunks of about the same length, in whole attention batches.
         const auto longest = std::size_t(lent ? first.lent_rows : model_->chunk), count = (total + longest - 1) / longest;
         const auto batch = std::size_t(model_->batch()), even = std::min(longest, ((total + count - 1) / count + batch - 1) / batch * batch);
+        for (auto& cache : first.cache) if (cache) cache.finish();
         if (lent) lend_slots(first, int(even));
+        if (first.own_cache) {
+            first.use();
+            Model::sync_refs(first);
+            for (int i = first.first; i < first.last; ++i)
+                if (auto& l = first.layers[i]; l.cache_layer >= 0)
+                    check(hipMemcpyAsync(l.refs, l.host_refs.data(), sizeof(l.host_refs), hipMemcpyHostToDevice, first.stream), "update the expert table");
+            check(hipStreamSynchronize(first.stream), "update the expert table");
+        }
         for (; at < total; at += chunks.back().ids.size()) chunks.push_back({ids.subspan(at, std::min(even, total - at)), int(position_ + at)});
         const auto start = [&](std::size_t i) {
             const auto& c = chunks[i];
@@ -1073,7 +1184,44 @@ private:
         } else check(second.done.finish(second.stream), "run the model");
         static_cast<ChunkRows&>(first) = first.usual;
         for (auto& r : model_->ranks) finish_profile(*r);
-        if (adapt_ && total >= 8) adapt(true);
+        if (first.own_cache) {
+            if (adapt_ && total >= 8) adapt_cache(first);
+        } else if (adapt_ && total >= 8) adapt(true);
+    }
+
+    // Fills the slots that were lent and gives others to experts the prompt used more.
+    void adapt_cache(Rank& r) {
+        r.use();
+        for (int kind = 0; kind < 2; ++kind) {
+            auto& cache = r.cache[kind];
+            if (!cache) continue;
+            auto& places = cache.residency;
+            auto& free = r.lent[kind];
+            if (!free.empty()) { // Experts that lost their slot without a copy in RAM come back from the file.
+                std::vector<const LayerWeights*> layers;
+                for (int i = r.first; i < r.last; ++i) if (r.layers[i].cache_layer >= 0 && r.layers[i].nvfp4 == (kind == 0)) layers.push_back(&r.layers[i]);
+                Bytes at = 0;
+                int side = 0;
+                for (int e = 0; e < places.experts(); ++e) {
+                    if (places.slot(e) >= 0 || places.record(e) >= 0) continue;
+                    const auto& l = *layers[std::size_t(e / kExperts)];
+                    if (at + l.pair_bytes() > model_->stage_bytes()) {
+                        side ^= 1, at = 0;
+                        check(hipStreamSynchronize(r.copies), "move experts");
+                    }
+                    auto* host = model_->staging[side].get() + at;
+                    at += l.pair_bytes();
+                    model_->workers->copy(host, l.up_file + e % kExperts * l.up_bytes(), l.up_bytes());
+                    model_->workers->copy(host + l.up_bytes(), l.down_file + e % kExperts * l.down_bytes(), l.down_bytes());
+                    check(hipMemcpyAsync(cache.slot(free.back()), host, l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "move an expert");
+                    places.put(e, free.back());
+                    free.pop_back();
+                }
+                check(hipStreamSynchronize(r.copies), "move experts");
+            }
+            cache.improve(std::exchange(free, {}));
+            cache.publish(r.stream);
+        }
     }
 
     // Takes the memory of the last expert slots for the rows of a long prompt. adapt() fills the slots again.
@@ -1084,6 +1232,13 @@ private:
         auto* base = reinterpret_cast<std::uint8_t*>((end - Model::lay_out_rows(r, lent, rows, nullptr)) & ~std::uintptr_t(255));
         for (const bool nvfp4 : {true, false}) for (auto& slot : r.expert_slots[nvfp4 ? 0 : 1]) {
             if (slot.data + Model::slot_bytes(nvfp4) <= base) continue;
+            if (r.own_cache) {
+                auto& slots = r.expert_slots[nvfp4 ? 0 : 1];
+                const int number = int(&slot - slots.data());
+                r.cache[nvfp4 ? 0 : 1].residency.vacate(number);
+                r.lent[nvfp4 ? 0 : 1].push_back(number);
+                continue;
+            }
             if (slot.layer >= 0) set_ref(r, slot.layer, slot.expert, {});
             slot.layer = slot.expert = -1;
         }
@@ -1208,9 +1363,15 @@ private:
     template<class Launch> void stream_experts(Rank& r, LayerWeights& l, int rows, const Launch& launch) {
         constexpr Bytes table = DeviceMemory::round(kExperts * sizeof(ExpertRef));
         const float weight = 1 - std::pow(1 - 1.f / 256, float(rows));
+        auto* cache = l.cache_layer >= 0 ? &r.cache[l.nvfp4 ? 0 : 1] : nullptr;
+        const auto index = [&](int e) { return l.cache_layer * kExperts + e; };
+        // A long prompt says as much as the tokens that uses are remembered for, not more.
+        const float share = std::min(1.f, float(runtime::ExpertResidency::kMemory) / float(rows));
+        if (cache && l.cache_layer == 0) cache->residency.next_token(float(rows) * share);
         std::vector<int> missing;
         for (int e = 0; e < kExperts; ++e) {
             const int n = counts_[e];
+            if (cache && n) cache->residency.used(index(e), float(n) * share);
             l.use[e] += weight * (float(n) / float(rows) - l.use[e]);
             if (n && !l.host_refs[e].gate_up) missing.push_back(e);
         }
@@ -1228,16 +1389,26 @@ private:
                 const auto at = table + k * l.pair_bytes();
                 refs[missing[i + k]] = {r.stage[side] + at, r.stage[side] + at + l.up_bytes()};
             }
+            const auto record = [&](std::size_t k) { return cache ? cache->residency.record(index(missing[i + k])) : -1; };
             model_->workers->run(n * (up_parts + down_parts), [&](std::size_t j) {
                 const auto k = j / (up_parts + down_parts), p = j % (up_parts + down_parts);
                 const auto e = missing[i + k];
+                if (record(k) >= 0) return;
                 const bool down = p >= up_parts;
                 const auto at = (down ? p - up_parts : p) * part, bytes = std::min(part, (down ? l.down_bytes() : l.up_bytes()) - at);
                 std::memcpy(host + table + k * l.pair_bytes() + (down ? l.up_bytes() : 0) + at,
                             (down ? l.down_file + e * l.down_bytes() : l.up_file + e * l.up_bytes()) + at, bytes);
             });
             r.stage_used[side].block(r.copies);
-            check(hipMemcpyAsync(r.stage[side], host, table + n * l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
+            if (!cache) check(hipMemcpyAsync(r.stage[side], host, table + n * l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
+            else {
+                check(hipMemcpyAsync(r.stage[side], host, table, hipMemcpyHostToDevice, r.copies), "copy experts");
+                for (std::size_t k = 0; k < n; ++k) {
+                    const auto at = table + k * l.pair_bytes();
+                    const auto* from = record(k) >= 0 ? cache->record(record(k)) : host + at;
+                    check(hipMemcpyAsync(r.stage[side] + at, from, l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
+                }
+            }
             copied_[side].record(r.copies);
             copied_[side].block(r.stream);
             launch(reinterpret_cast<const ExpertRef*>(r.stage[side]));
@@ -1371,6 +1542,7 @@ private:
     std::vector<Checkpoint> checkpoints_;
 
     Pinned<RouteHost> route_host_;
+    Pinned<std::int32_t> route_log_; // [visits][8]
     std::uint32_t route_sequence_ = 0;
     Pinned<float> cold_rows_, logits_host_;
     Pinned<Best> best_host_;

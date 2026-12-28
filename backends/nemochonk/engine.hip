@@ -15,6 +15,7 @@
 
 #include <hip/hip_runtime.h>
 #include <rdna4/runtime/device_clear.hpp>
+#include <rdna4/runtime/file_pages.hpp>
 #include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 #include <algorithm>
@@ -902,6 +903,8 @@ struct ModelState {
             const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
             std::memcpy(to, lw.host_up_exps + first, cfg.expert_up_bytes(3));
             std::memcpy(to + up_bytes, lw.host_down_exps + first, cfg.expert_down_bytes(3));
+            rdna4::runtime::release_pages(lw.host_up_exps + first, cfg.expert_up_bytes(3));
+            rdna4::runtime::release_pages(lw.host_down_exps + first, cfg.expert_down_bytes(3));
         });
     }
 
@@ -1475,7 +1478,7 @@ static bool upload_dense(ModelState& model, const std::vector<PlanEntry>& plan, 
 static Bytes available_vram_for_device(int ordinal, Bytes reserve) {
     const auto hw = rdna4::hardware();
     for (const auto & g : hw.gpus) {
-        if (g.hip_ordinal == ordinal) return rdna4::gpu_budget(g, reserve);
+        if (g.hip_ordinal == ordinal) return rdna4::planned_budget(g, reserve);
     }
     size_t free_b = 0, total_b = 0;
     if (hipSetDevice(ordinal) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
@@ -4658,6 +4661,7 @@ public:
             cache1 = opts_.expert_cache_secondary ? std::min(opts_.expert_cache_secondary, free1) : free1;
             place_cache(1, st->dev1, cache1, draft_limit(1, cache1));
         }
+        for (const auto& shard : st->shards) rdna4::runtime::release_pages(shard.base, shard.size);
         if (const auto budget = pinned_expert_budget(opts_.expert_pin, st->pair_bytes); budget && opts_.max_batch >= 64)
             st->pin_experts(pin_order(ranking, [&](int id) { return cfg.is_moe(id / cfg.n_expert) ? int(st->exp_table[id].gpu) : -2; }), budget);
         if (opts_.inference.placement != rdna4::Placement::Frozen && st->zero_prune == ExpertSlotKind::Dense &&

@@ -281,6 +281,7 @@ public:
         if (plan_) {
             o.vram_budget = plan_->vram_budget;
             o.max_resident = plan_->resident_experts;
+            o.expert_cache = plan_->cache || !plan_->hybrid;
         }
         if (o.draft_path.empty()) {
             if (const char* d = std::getenv("MOFU_G4MOE_DRAFT"); d && *d) o.draft_path = d;
@@ -295,6 +296,7 @@ public:
         }
         if (const char* r = std::getenv("MOFU_G4MOE_RANKING"); r && *r) o.expert_ranking = r;
         if (const char* g = std::getenv("MOFU_G4MOE_GRAPH"); g && *g == '0') o.graph = false;
+        if (const char* e = std::getenv("MOFU_G4MOE_CACHE"); e && *e) o.expert_cache = std::string_view(e) != "0";
         if (const char* e = std::getenv("MOFU_G4MOE_ELASTIC_KV"); e && *e) o.elastic_kv = std::string_view(e) != "0";
         if (const char* compact = std::getenv("MOFU_G4MOE_COMPACT_LOGITS"))
             o.compact_logits = std::string_view(compact) == "1";

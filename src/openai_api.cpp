@@ -494,7 +494,7 @@ ServerStatusSnapshot ServerTelemetry::snapshot(std::size_t pending_requests) con
                 g.wddm_known = gpu.wddm_known;
                 g.wddm_nonlocal_known = gpu.wddm_shared_known;
                 g.vram_total = gpu.vram_total;
-                g.vram_free = gpu.vram_free;
+                g.vram_free = unused_vram(gpu);
                 g.wddm_budget = gpu.wddm_budget;
                 g.wddm_usage = gpu.wddm_usage;
                 g.wddm_nonlocal_budget = gpu.wddm_shared_budget;

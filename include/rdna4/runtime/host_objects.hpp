@@ -1,6 +1,7 @@
 #pragma once
 // Host side of a HIP engine: the mapped model file, worker threads and owners of HIP objects. Windows only.
 #include <rdna4/engine.hpp>
+#include <rdna4/runtime/file_pages.hpp>
 #include <hip/hip_runtime.h>
 #include <immintrin.h>
 
@@ -71,6 +72,8 @@ public:
         if (offset > size_ || bytes > size_ - offset) throw std::runtime_error("a tensor lies outside the model file");
         return data_ + offset;
     }
+    // Once most of it has been copied elsewhere. See file_pages.hpp.
+    void release() const { release_pages(data_, std::size_t(size_)); }
 
 private:
     void close() {

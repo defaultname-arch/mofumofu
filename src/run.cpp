@@ -365,7 +365,7 @@ static int doctor(bool json) {
         if(json) {
             out<<(first?"":",")<<"{\"hip_ordinal\":"<<g.hip_ordinal<<",\"name\":"<<jstr(g.name)
                <<",\"arch\":"<<jstr(g.arch)<<",\"pci_bdf\":"<<jstr(g.pci_bus)
-               <<",\"vram_free\":"<<g.vram_free<<",\"vram_total\":"<<g.vram_total
+               <<",\"vram_free\":"<<unused_vram(g)<<",\"vram_total\":"<<g.vram_total
                <<",\"drives_display\":"<<(g.display_known?display:"null")
                <<",\"wddm_non_local_known\":"<<g.wddm_shared_known
                <<",\"wddm_non_local_budget\":"<<g.wddm_shared_budget
@@ -373,7 +373,7 @@ static int doctor(bool json) {
                <<",\"wddm_pin_budget\":"<<pin<<'}';
         } else {
             out<<"HIP "<<id<<" "<<g.name<<" ("<<g.arch<<", "<<g.pci_bus<<") | VRAM "
-               <<g.vram_free/MiB<<" / "<<g.vram_total/MiB<<" MiB free | display="<<display
+               <<unused_vram(g)/MiB<<" / "<<g.vram_total/MiB<<" MiB free | display="<<display
 #ifdef _WIN32
                <<" | WDDM NON_LOCAL pin budget "<<pin/MiB<<" MiB"
 #else
@@ -825,7 +825,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "  --reset-mode       kv: clear KV/position; full: also restore placement state\n"
                    "  --placement        expert placement for DeepSeek (async, epoch, frozen) and NemoChonk (async, frozen)\n"
                    "  --host-limit MIB   plan for this much RAM (DeepSeek, Qwen 3.8 / 4, Gemma 26B A4B, NemoChonk)\n"
-                   "  --vram-limit MIB   cap the planned GPU budget (Gemma 26B A4B hybrid CPU-expert mode)\n"
+                   "  --vram-limit MIB   cap the VRAM to plan with on each GPU\n"
                    "  --force FILE       teacher forcing: decode step i feeds FILE's token i-1 instead of the greedy\n"
                    "                     prediction (parity against a reference continuation; top1 is still recorded)\n";
         return argc<2 || (serve && argc==2)?2:0;
@@ -1023,8 +1023,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         throw std::invalid_argument("--placement applies to DeepSeek and NemoChonk");
     if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk && !inkling && !qwen35) || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, Gemma 26B A4B, NemoChonk or Inkling-2-Mini planning");
-    if(vram_limit && (!gemma_moe || (!plan_only && !auto_plan)))
-        throw std::invalid_argument("--vram-limit requires Gemma 26B A4B planning");
+    if(vram_limit && !plan_only && !auto_plan) throw std::invalid_argument("--vram-limit requires automatic placement");
     const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(ARG("MOFU_G4_UBATCH")):
         deepseek?env_number(ARG("MOFU_DS_PREFILL")):qwen4exp?env_number(ARG("MOFU_QFN_PREFILL")):qwen35?env_number(ARG("MOFU_QWEN35_PREFILL")):
         gemma_moe?env_number(ARG("MOFU_G4MOE_UBATCH")):muse?env_number(ARG("MOFU_MUSE_PREFILL")):

@@ -91,7 +91,8 @@ struct GemmaMoePlan {
     std::size_t resident_experts{}, total_experts{};
     Bytes vram_budget{}, expert_vram_bytes{}, expert_host_bytes{};
     Bytes draft_vram_bytes{};
-    bool hybrid{};
+    bool hybrid{}; // Not all experts are in VRAM.
+    bool cache{};  // Those outside are in pinned RAM and move in when used. Otherwise they run on the CPU.
 };
 
 struct DeepSeekPlan {
@@ -191,6 +192,7 @@ struct Inkling2Plan {
     unsigned vocab{}, padded_vocab{}; // The head computes `vocab` rows; the matrix has padded_vocab.
     Bytes host_expert_bytes{};      // Experts of every layer that is not pinned. They stay in RAM.
     Bytes staging_bytes{};          // Pinned, in two buffers.
+    bool gpu_cache{};               // Experts outside VRAM are in pinned RAM and move in when used, instead of running on the CPU.
 };
 
 // The planner prices Muse FITQ targets and drafters. The GPU engine has no FITQ kernels for Muse yet and refuses them.

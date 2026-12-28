@@ -75,6 +75,13 @@ struct Kind { // Experts whose records have the same size.
     Pinned<Spare> spares;
     Pinned<std::int32_t> taken_by;
     std::vector<int> offered; // The slot behind each spare.
+    std::vector<int> cold;    // With Rank::absent: the least used slots, the offered ones among them.
+    int records = 0;          // In RAM.
+    bool too_many() const { return int(slots.size()) + records <= experts; } // For VRAM and RAM together, with one record to spare.
+};
+struct Saved { // An expert on its way from VRAM to pinned memory.
+    int index{};
+    std::uint8_t* record{};
 };
 
 struct Rank {
@@ -93,7 +100,7 @@ struct Rank {
     std::vector<Kind> kinds;
     std::uint64_t* table{};
     std::vector<std::uint64_t> where;   // The same as the table, between tokens.
-    std::vector<std::uint8_t*> pinned;  // Null: only in the file.
+    std::vector<std::uint8_t*> pinned;  // Null: no copy in RAM. Such an expert keeps its slot, or is only in the file.
     std::vector<float> use;             // Running mean of the uses per token.
     std::vector<Pinned<std::uint8_t>> arena;
     Pinned<std::uint64_t> table_host, answers, stage_tables; // answers: where the host put absent experts.
@@ -101,7 +108,10 @@ struct Rank {
     Pinned<RouteLog> logs;
     Pinned<std::int32_t> counts;
     std::uint32_t sequence = 0;
-    bool partial = false, absent = false; // Some experts are outside of VRAM; some of those only in the file.
+    bool partial = false, absent = false; // Some experts are outside of VRAM; some have no copy in RAM.
+    bool lost = false;                    // Some are only in the file right now.
+    std::vector<Saved> saving;            // Until `saved`.
+    Event saved;
     Event stage_used[2], table_used[kTables], inbox_used[2], upload_used[2];
     int stage_side = 0, table_side = 0;
 
@@ -145,6 +155,7 @@ public:
         if (plan_.ranks.size() > 1) chunk = std::min(chunk, int(kStaging / (Bytes(c.E) * sizeof(float)))); // Sent in one buffer.
         batch = mixer_batch(c.moe, chunk);
         for (std::size_t i = 0; i < plan_.ranks.size(); ++i) load(i);
+        for (const auto& f : files_) f->release();
         for (auto& ids : tokens) ids.allocate(std::size_t(chunk));
         if (plan_.host_embedding) for (auto& e : embedding) e.allocate(std::size_t(chunk) * std::size_t(c.E));
     }
@@ -382,7 +393,9 @@ private:
         const auto size = [&](int index) { return r.kinds[std::size_t(r.layers[std::size_t(index / c.experts)].kind)].record; };
         std::vector<int> order(r.where.size());
         std::iota(order.begin(), order.end(), 0);
-        std::ranges::stable_partition(order, [&](int i) { return (r.where[std::size_t(i)] & kOutside) != 0; });
+        // Then copies of some from every layer, so that each kind has records to give to those that leave VRAM.
+        const auto rest = std::ranges::stable_partition(order, [&](int i) { return (r.where[std::size_t(i)] & kOutside) != 0; });
+        std::ranges::stable_sort(rest, {}, [&](int i) { return i % c.experts; });
         Bytes left = plan_.host_pinned_bytes - std::min(plan_.host_pinned_bytes, pinned_);
         if (plan_.host_pinned_bytes < plan_.expert_bytes) left /= plan_.ranks.size() - (ranks.size() - 1);
         std::size_t next = 0;
@@ -409,6 +422,8 @@ private:
         }
         r.absent = next < order.size();
         for (std::size_t i = 0; i < r.where.size(); ++i) if (r.where[i] & kOutside) r.where[i] = r.home(int(i));
+        r.lost = std::ranges::find(r.where, kOutside) != r.where.end();
+        for (std::size_t i = 0; i < r.where.size(); ++i) r.kinds[std::size_t(r.layers[i / std::size_t(c.experts)].kind)].records += r.pinned[i] != nullptr;
     }
     void fill_slots(Rank& r, Kind& k) {
         // From pinned memory at once, the others through the staging buffers.

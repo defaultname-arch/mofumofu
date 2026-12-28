@@ -178,7 +178,55 @@ bool mentions_fallback(const PlacementPlan& p) {
 }
 }
 
+// Other programs have VRAM that HIP and the DXGI budget call free.
+void test_other_programs() {
+    UserRequest u;
+    u.context = 8192;
+    u.primary = 0, u.secondary = -1;
+    auto h = host(64, 8, 1, 8);
+    h.gpus = {gpu(0, true, false)};
+    h.gpus[0].wddm_budget = 15800 * MiB, h.gpus[0].wddm_usage = 0, h.gpus[0].vram_free = 16150 * MiB;
+    const auto alone = make_plan(h, nullptr, a4b_release(), u);
+    const auto& all = std::get<GemmaMoePlan>(alone.backend);
+    REQUIRE(alone.runnable && !all.hybrid && !all.cache && !all.expert_host_bytes);
+    h.gpus[0].vram_others_known = true;
+    REQUIRE(!std::get<GemmaMoePlan>(make_plan(h, nullptr, a4b_release(), u).backend).hybrid);
+    REQUIRE(unused_vram(h.gpus[0]) == 16150 * MiB);
+
+    h.gpus[0].vram_others = 2 * GiB;
+    REQUIRE(unused_vram(h.gpus[0]) == 14 * GiB);
+    // What is left has 5% for Windows. Engines that go by the free VRAM of HIP get a larger reserve.
+    REQUIRE(gpu_budget(h.gpus[0], 256 * MiB) == 14 * GiB - 16 * GiB / 20);
+    const auto shared = make_plan(h, nullptr, a4b_release(), u);
+    const auto& some = std::get<GemmaMoePlan>(shared.backend);
+    REQUIRE(shared.runnable && some.hybrid && some.cache && some.resident_experts > 3000 && some.resident_experts < 3700);
+    REQUIRE(shared.budget.gpu_reserve[0] == 2 * GiB && shared.budget.host_pinned > some.expert_host_bytes);
+    // An engine that measures again must not leave them their VRAM twice, or it refuses what was planned.
+    for (const Bytes others : {Bytes(0), 1 * GiB, 5 * GiB}) {
+        auto g = h.gpus[0];
+        g.vram_others = others;
+        const auto planned = gpu_budget(g, 768 * MiB), again = planned_budget(g, 768 * MiB + others);
+        REQUIRE(again >= planned && again <= planned + 64 * MiB);
+    }
+    REQUIRE(some.expert_host_bytes > (some.total_experts - some.resident_experts) * (3 * MiB));
+
+    // Too little RAM to pin: the cold experts run on the CPU.
+    auto small = h;
+    small.gpus[0].wddm_shared_known = true;
+    small.gpus[0].wddm_shared_budget = 2 * GiB;
+    const auto on_cpu = make_plan(small, nullptr, a4b_release(), u);
+    REQUIRE(on_cpu.runnable && !std::get<GemmaMoePlan>(on_cpu.backend).cache);
+
+    // A model that does not fit beside them is still loaded, with a warning.
+    h.gpus[0].vram_others = 14 * GiB;
+    const auto crowded = make_plan(h, nullptr, a4b_release(), u);
+    REQUIRE(crowded.runnable && !std::get<GemmaMoePlan>(crowded.backend).hybrid);
+    REQUIRE(crowded.rationale.front().find("Other programs use up to 14336 MiB") != std::string::npos);
+    std::cout << "planner: VRAM of other programs is left to them\n";
+}
+
 int main() try {
+    test_other_programs();
     UserRequest u;
     u.context = 8192;
     auto display = host(32, 16, 1, 16);
@@ -518,7 +566,7 @@ int main() try {
                   << ", host " << moe.expert_host_bytes / MiB << " MiB, budget "
                   << p.budget.gpu_available[0] / MiB << " MiB\n";
         REQUIRE(p.runnable && p.budget.gpu_available[0] == (15500 - 1024 - 256) * MiB);
-        REQUIRE(moe.expert_host_bytes <= 256 * MiB);
+        REQUIRE(moe.expert_host_bytes <= (256 + 409) * MiB);
         REQUIRE(std::any_of(p.rationale.begin(), p.rationale.end(), [](const auto& s) {
             return s.find("live DXGI") != std::string::npos && s.find("1024 MiB") != std::string::npos;
         }));

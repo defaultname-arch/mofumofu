@@ -71,7 +71,7 @@ std::string plan_json(const PlacementPlan& p, const HardwareProfile& h, bool cal
         if(d->ram_tier_bytes) j<<*d->ram_tier_bytes; else j<<"null";
         j<<",\"ram_tier_lock\":"<<d->ram_tier_lock<<'}';
     } else if (const auto* m=std::get_if<GemmaMoePlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(m->hybrid?"hybrid":"resident")<<",\"gpu\":"<<m->gpu<<",\"max_ctx\":"<<m->max_ctx
+        j<<"{\"mode\":"<<jstr(m->cache?"cache":m->hybrid?"hybrid":"resident")<<",\"gpu\":"<<m->gpu<<",\"max_ctx\":"<<m->max_ctx
          <<",\"max_batch\":"<<m->max_batch<<",\"resident_experts\":"<<m->resident_experts
          <<",\"total_experts\":"<<m->total_experts<<",\"vram_budget\":"<<m->vram_budget
          <<",\"expert_vram_bytes\":"<<m->expert_vram_bytes<<",\"expert_host_bytes\":"<<m->expert_host_bytes<<'}';
@@ -107,7 +107,7 @@ std::string plan_json(const PlacementPlan& p, const HardwareProfile& h, bool cal
          <<",\"vram_reserve_small\":"<<gd->vram_reserve_small<<'}';
     } else if (const auto* ik=std::get_if<Inkling2Plan>(&p.backend)) {
         j<<"{\"mode\":"<<jstr(ik->ranks.size()>1?"dual-layer":"single")<<",\"max_ctx\":"<<ik->max_ctx
-         <<",\"max_batch\":"<<ik->max_batch<<",\"kv_q8\":"<<ik->kv_q8<<",\"ring_cells\":"<<ik->ring_cells
+         <<",\"max_batch\":"<<ik->max_batch<<",\"kv_q8\":"<<ik->kv_q8<<",\"gpu_cache\":"<<ik->gpu_cache<<",\"ring_cells\":"<<ik->ring_cells
          <<",\"vocab\":"<<ik->vocab<<",\"padded_vocab\":"<<ik->padded_vocab
          <<",\"host_expert_bytes\":"<<ik->host_expert_bytes<<",\"staging_bytes\":"<<ik->staging_bytes<<",\"ranks\":[";
         for(std::size_t i=0;i<ik->ranks.size();++i) {

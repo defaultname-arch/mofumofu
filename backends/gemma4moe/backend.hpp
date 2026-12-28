@@ -3,13 +3,16 @@
 //
 // One GPU holds the embeddings, attention, dense FFN, router, KV and as many routed experts as fit. With the whole
 // model resident (RX 9070 XT, 16 GB) every layer runs on the GPU and single-token decode replays a HIP graph. When
-// VRAM is short (display card, long context, simulated cap) the cold experts stay in host RAM and run on the CPU
+// VRAM is short (display card, long context, simulated cap) the experts used least stay in pinned RAM. Every layer still
+// runs on the GPU, and an expert moves into the slot of a less used one as soon as a token needs it
+// (rdna4/runtime/expert_residency.hpp). Only without enough pinned RAM the cold experts run on the CPU
 // (cpu_q4_0.*) in parallel with the GPU's resident experts and dense FFN; the router result crosses PCIe per layer
 // that has CPU experts. The default layer placement keeps a fully resident prefix of layers, which decode replays as
 // one HIP graph before running the hybrid tail layers eagerly.
 #include "loader.hpp"
 #include "cpu_q4_0.hpp"
 #include <rdna4/engine.hpp>
+#include <rdna4/runtime/expert_residency.hpp>
 #include <rdna4/sampler.hpp>
 
 #include <cstdint>
@@ -29,6 +32,7 @@ struct Options {
     std::string expert_ranking;      // optional ranking file (loader.hpp read_expert_ranking)
     std::string draft_path;          // optional gemma4-assistant MTP GGUF (26B A4B, hidden_out=2816)
     bool graph = true;               // HIP graph replay for single-token decode (whole model, or the GPU prefix)
+    bool expert_cache = true;        // experts beyond the VRAM stay in pinned RAM and move in when used (MOFU_G4MOE_CACHE=0: on the CPU)
     bool elastic_kv = true;          // lend unused global KV to cold experts (MOFU_G4MOE_ELASTIC_KV=0 disables)
     bool compact_logits = true;      // GPU-compacted candidate transfer for temp > 0 (MOFU_G4MOE_COMPACT_LOGITS=0 disables)
     std::vector<std::uint32_t> cpu_set; // optional CPU affinity hint (planner format), unused when empty

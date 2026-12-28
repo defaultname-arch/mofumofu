@@ -6,7 +6,7 @@
 
 **Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.3.3](https://img.shields.io/badge/release-v0.3.3-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)
+[![릴리스 v0.3.4](https://img.shields.io/badge/release-v0.3.4-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 소스 빌드](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.3.3 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.3.4 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -37,11 +37,12 @@
 - **일반 채팅에서도 투기적 디코딩이 동작합니다.** Gemma 4·Qwen4·NemoChonk의 MTP와 Muse-Glimmer(GGUF·FITQ)·QFN의 DFlash-2 모두 `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` 설정에서 작동하며, 정확한 기각 샘플링으로 원본 모델의 출력 분포를 유지합니다.
 - **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
 - **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
+- **다른 프로그램과 GPU를 나눠 써도 빠릅니다.** 모니터나 다른 프로그램이 쓰는 VRAM은 비워 두고, MoE 모델의 나머지는 램에 둡니다. RX 9070 XT의 VRAM 5GB가 이미 차 있어도 MTP를 켠 Gemma 4 26B A4B가 **262 tok/s**를 냅니다(v0.3.3은 71).
 - **약 66MB ZIP 하나면 끝.** 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다.
 
 ## 빠른 시작
 
-1. [v0.3.3 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)에서 **`mofu-0.3.3-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.3.4 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.4)에서 **`mofu-0.3.4-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -222,7 +223,7 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.3-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.4-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ## 현재 한계
 

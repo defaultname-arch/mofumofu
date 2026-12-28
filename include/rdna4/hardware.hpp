@@ -35,6 +35,10 @@ struct GpuInfo {
     Bytes wddm_shared_budget{}, wddm_shared_usage{};
     bool drives_display{};
 
+    // Local VRAM in use by other programs. On Windows neither HIP nor the budget of DXGI counts it.
+    Bytes vram_others{};
+    bool vram_others_known{};
+
     // Query failures are distinguishable from a real zero budget.
     bool wddm_known{}, wddm_shared_known{}, display_known{};
     std::uint64_t driver_version{}; // DXGI user-mode driver version, zero if unavailable.
@@ -49,14 +53,35 @@ struct HardwareProfile {
     std::vector<GpuInfo> gpus;
 };
 
+// Local VRAM nobody uses.
+constexpr Bytes unused_vram(const GpuInfo& gpu) noexcept {
+    const auto free = gpu.vram_free < gpu.vram_total ? gpu.vram_free : gpu.vram_total;
+    if (!gpu.vram_others_known) return free;
+    const auto used = gpu.vram_others + gpu.wddm_usage;
+    const auto rest = gpu.vram_total > used ? gpu.vram_total - used : 0;
+    return rest < free ? rest : free;
+}
+
 // Net local VRAM for new allocations, with process-local WDDM accounting where available.
 constexpr Bytes gpu_budget(const GpuInfo& gpu, Bytes reserve) noexcept {
-    auto free = gpu.vram_free < gpu.vram_total ? gpu.vram_free : gpu.vram_total;
-    if (gpu.wddm_known) {
-        const auto wddm_free = gpu.wddm_budget > gpu.wddm_usage ? gpu.wddm_budget - gpu.wddm_usage : 0;
-        if (wddm_free < free) free = wddm_free;
-    }
-    return free > reserve ? free - reserve : 0;
+    const auto less = [](Bytes a, Bytes b) { return a > b ? a - b : 0; };
+    // Windows starts to move memory to RAM when all programs together reach about 95% of the VRAM.
+    const auto windows = gpu.vram_others_known ? gpu.vram_total / 20 : 0;
+    const auto rest = less(unused_vram(gpu), reserve > windows ? reserve : windows);
+    if (!gpu.wddm_known) return rest;
+    const auto budget = less(less(gpu.wddm_budget, gpu.wddm_usage), reserve);
+    return budget < rest ? budget : rest;
+}
+
+// The same for an engine that measures again at its start. The reserve of a plan already has the VRAM of other programs.
+constexpr Bytes planned_budget(const GpuInfo& gpu, Bytes reserve) noexcept {
+    if (!gpu.vram_others_known) return gpu_budget(gpu, reserve);
+    const auto less = [](Bytes a, Bytes b) { return a > b ? a - b : 0; };
+    auto rest = less(less(gpu.vram_total, gpu.wddm_usage), reserve);
+    if (gpu.vram_free < rest) rest = gpu.vram_free;
+    if (!gpu.wddm_known) return rest;
+    const auto budget = less(less(gpu.wddm_budget, gpu.wddm_usage), less(reserve, gpu.vram_others));
+    return budget < rest ? budget : rest;
 }
 
 // Safe Windows WDDM GPU-pinned host memory ceiling (hipHostMalloc + hipHostRegister).

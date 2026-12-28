@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <limits>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -216,6 +217,28 @@ const Adapter* match_adapter(const std::vector<Adapter>& adapters, const hipDevi
     return match;
 }
 
+// What all programs together keep in local memory: the figure of the Task Manager.
+std::optional<Bytes> local_memory_in_use(const LUID& luid) {
+    D3DKMT_QUERYSTATISTICS adapter{};
+    adapter.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    adapter.AdapterLuid = luid;
+    if (D3DKMTQueryStatistics(&adapter) != 0) return std::nullopt;
+    Bytes used = 0;
+    bool local = false;
+    for (ULONG i = 0; i < adapter.QueryResult.AdapterInformation.NbSegments; ++i) {
+        D3DKMT_QUERYSTATISTICS segment{};
+        segment.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        segment.AdapterLuid = luid;
+        segment.QuerySegment.SegmentId = i;
+        if (D3DKMTQueryStatistics(&segment) != 0) return std::nullopt;
+        const auto& s = segment.QueryResult.SegmentInformation;
+        if (s.Aperture) continue;
+        used += s.BytesResident;
+        local = true;
+    }
+    return local ? std::optional(used) : std::nullopt;
+}
+
 void query_dxgi(GpuInfo& result, const Adapter& adapter, unsigned node) {
     ComPtr<IDXGIAdapter3> dxgi3;
     DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
@@ -224,6 +247,10 @@ void query_dxgi(GpuInfo& result, const Adapter& adapter, unsigned node) {
             result.wddm_budget = memory.Budget;
             result.wddm_usage = memory.CurrentUsage;
             result.wddm_known = true;
+            if (const auto used = local_memory_in_use(adapter.luid)) {
+                result.vram_others = *used > memory.CurrentUsage ? *used - memory.CurrentUsage : 0;
+                result.vram_others_known = true;
+            }
         }
         DXGI_QUERY_VIDEO_MEMORY_INFO shared{};
         if (SUCCEEDED(dxgi3->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {

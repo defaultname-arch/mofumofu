@@ -107,7 +107,10 @@ void check_plan(const PlacementPlan& p, const UserRequest& u, bool q8) {
         if (p.runnable && r.nvfp4_slots < waiting) REQUIRE(b.gpu_available[i] - used < small_expert);
         REQUIRE(r.nvfp4_slots <= waiting);
     }
-    REQUIRE(next == 24 && k.host_expert_bytes == loose && b.host_weights == loose + 492106752);
+    REQUIRE(next == 24 && b.host_weights == k.host_expert_bytes + 492106752);
+    // With the cache, RAM holds the experts outside VRAM and copies of up to 48 of each size.
+    if (k.gpu_cache) REQUIRE(k.host_expert_bytes <= loose - k.ranks[0].cache_bytes + 48 * (4478976ull + 8460288) && b.host_pinned > k.host_expert_bytes);
+    else REQUIRE(k.host_expert_bytes == loose);
 }
 
 PlacementPlan placed(const HardwareProfile& h, const UserRequest& u, bool q8 = true) {
@@ -192,9 +195,9 @@ void plan_tests() {
 
     // RAM has to hold the experts outside VRAM; two GPUs hold them all.
     u = {};
-    REQUIRE(!placed(host(18 * GiB, {gpu(0, true)}), u).runnable && placed(host(22 * GiB, {gpu(0, true)}), u).runnable);
+    REQUIRE(!placed(host(14 * GiB, {gpu(0, true)}), u).runnable && placed(host(22 * GiB, {gpu(0, true)}), u).runnable);
     REQUIRE(placed(host(14 * GiB, {gpu(0, true), gpu(1, false)}), u).runnable);
-    u.host_limit = 18 * GiB;
+    u.host_limit = 14 * GiB;
     REQUIRE(!placed(single, u).runnable);
     u = {};
     p = make_plan(host(100 * GiB, {}), nullptr, inkling2_index(), u); // Without a GPU: only what one would need.

@@ -4,6 +4,8 @@
 #include "../gemma4/kernels_fast.hpp"
 #include "config.hpp"
 
+#include <rdna4/runtime/expert_cache.hpp>
+
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -52,14 +54,24 @@ void launch_grouped_experts(hipStream_t s, const void* gate_up, const void* down
 // Prefill experts (any M). route builds, per resident expert, the ordered list of (token, k) slots and 64-row
 // tiles: perm[], tiles[i] = {expert, first row in perm, rows}, n_tiles[0] = tile count.
 void launch_route_build(hipStream_t s, const int* ids, const int* table, int M, int n_expert, int top_k,
-                        int* perm, int* tiles, int* n_tiles, int max_tiles);
+                        int* perm, int* tiles, int* n_tiles, int max_tiles, unsigned* use = nullptr);
+// With `use`, route build adds the rows of each expert to it and leaves them behind n_tiles, from kTileCounts on.
+inline constexpr int kTileCounts = 8;
+struct ExpertFetch {
+    std::uint64_t from, to; // Whole records.
+    int expert, pad;
+};
+// Copies those experts of the list that the batch uses.
+void launch_fetch(hipStream_t s, const ExpertFetch* list, int count, const int* n_tiles, std::size_t bytes);
 // Grouped Q4_0 x Q8_1 WMMA GEMM over tiles: Y[slot][n] = row_scale[slot] * (W_e[n] . X[slot / x_div]).
 void launch_moe_gemm(hipStream_t s, const void* W, const int* table, const int* tiles, const int* n_tiles,
                      int max_tiles, const int* perm, const block_q8_1* X, int x_div, float* Y,
-                     const float* row_scale, int N, int K, std::size_t slot_blocks);
+                     const float* row_scale, int N, int K, std::size_t slot_blocks, const std::uint64_t* where = nullptr,
+                     std::size_t part = 0);
+// `where` replaces W and table: the address of each expert's record, 0 to leave the expert out. The matrix is at `part` in it.
 // act[slot] = Q8_1(gelu(H[slot][0:EF]) * H[slot][EF:2EF]) for resident slots.
 void launch_moe_geglu(hipStream_t s, const float* H, const int* ids, const int* table, block_q8_1* act,
-                      int slots, int EF);
+                      int slots, int EF, const std::uint64_t* where = nullptr);
 
 // Per token: mlp_n = rms(mlp) * post1; moe = sum_k rows (+ extra); moe_n = rms(moe) * post2;
 //   x = (x + rms(mlp_n + moe_n) * post) * out_scale[0]; y = rms(x) * next_w -> q8_out and/or f32_out.
@@ -69,7 +81,7 @@ void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_
                     const float* post, const float* out_scale, const float* next_w, block_q8_1* q8_out,
                     float* f32_out, int M, int E, float eps);
 
-// Everything of a layer behind its attention for M <= 4 tokens, when all its experts are in VRAM: launch_moe_prep, the router, the
+// Everything of a layer behind its attention for M <= 4 tokens, when all its experts are in VRAM or in a cache: launch_moe_prep, the router, the
 // shared FFN, the experts and launch_combine in one. Same results to the bit.
 struct MoeStep {
     float* x;
@@ -86,8 +98,14 @@ struct MoeStep {
     block_q8_1* q8_out;
     float* f32_out;
 };
+struct CachedMoeStep : MoeStep { // With a cache instead of exp_gate_up to down_blocks.
+    rdna4::runtime::ExpertCacheView cache;
+    std::int32_t* log; // Mapped host memory, [layers][kMaxDecodeRoutes]: the experts of the step.
+    int layer;
+};
 std::size_t moe_step_bytes(); // Of `parts`, zeroed once.
 void launch_moe_step(hipStream_t s, const MoeStep& step, void* parts, int M, int F, float eps);
+void launch_moe_step(hipStream_t s, const CachedMoeStep& step, void* parts, int M, int F, float eps);
 
 // Each row writes {first index of maximum, any non-finite logit} to out. Scratch and counters are per row.
 struct CompactArgmax {

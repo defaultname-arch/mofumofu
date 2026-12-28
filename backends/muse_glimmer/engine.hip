@@ -237,7 +237,7 @@ static size_t rank_weight_bytes(const MuseConfig & cfg, const MuseRankShard & sh
 static Bytes available_vram_for_device(int ordinal, Bytes reserve) {
     const auto hw = rdna4::hardware();
     for (const auto & g : hw.gpus) {
-        if (g.hip_ordinal == ordinal) return rdna4::gpu_budget(g, reserve);
+        if (g.hip_ordinal == ordinal) return rdna4::planned_budget(g, reserve);
     }
     size_t free_b = 0, total_b = 0;
     if (hipSetDevice(ordinal) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
