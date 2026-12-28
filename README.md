@@ -6,7 +6,7 @@
 
 **A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2)
+[![Release v0.3.3](https://img.shields.io/badge/release-v0.3.3-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 source build](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.3.2](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.3.3](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -41,7 +41,7 @@
 
 ## Quick Start
 
-1. Download **`mofu-0.3.2-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.2 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.3.3-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.3 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -220,7 +220,7 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.2-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.3-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -317,7 +317,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.2` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.3` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ### Linux Build (ROCm / RDNA 4)
@@ -374,6 +374,7 @@ HIP_VISIBLE_DEVICES=0 ./bin/mofu serve "$model"     # expose only HIP device 0 t
 - **Memory budgets:** there is no WDDM on Linux. Free VRAM comes from HIP plus the `amdgpu` sysfs counters (which include the desktop's framebuffers), and `mofu doctor` shows a pinned host budget instead of the WDDM `NON_LOCAL` budget. A commit limit applies only under strict overcommit (`vm.overcommit_memory=2`).
 - **Allocator settings:** `mofu` does not read `PYTORCH_CUDA_ALLOC_CONF`. If you run PyTorch workloads on the same ROCm Linux machine, leave `expandable_segments` off: in our Linux testing it produced corrupted outputs and HIP launch failures.
 - **Images:** without Windows codecs, image input accepts JPEG, PNG, BMP and GIF. WebP, TIFF and HEIC need Windows.
+- **WSL2:** not supported yet. In our test Qwen4 35B stopped at the first request with `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`. `HIP_LAUNCH_BLOCKING=1` avoided it, but generation was more than three times slower than on Windows.
 - **Stopping the server:** `Ctrl+C` or `SIGTERM` stops `mofu serve` cleanly.
 
 ## Roadmap

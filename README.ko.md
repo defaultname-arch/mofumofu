@@ -6,7 +6,7 @@
 
 **Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.3.2](https://img.shields.io/badge/release-v0.3.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2)
+[![릴리스 v0.3.3](https://img.shields.io/badge/release-v0.3.3-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 소스 빌드](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.3.2 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.3.3 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -41,7 +41,7 @@
 
 ## 빠른 시작
 
-1. [v0.3.2 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.2)에서 **`mofu-0.3.2-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.3.3 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.3)에서 **`mofu-0.3.3-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -220,7 +220,7 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.2-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.3-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ## 현재 한계
 
@@ -288,6 +288,7 @@ HIP_VISIBLE_DEVICES=0 ./bin/mofu serve "$model"     # HIP 장치 0번만 mofu에
 - **메모리 예산:** Linux에는 WDDM이 없습니다. 남은 VRAM은 HIP 값과 `amdgpu` sysfs 카운터(데스크톱 프레임버퍼 포함)로 계산하고, `mofu doctor`는 WDDM `NON_LOCAL` 대신 고정(pinned) 호스트 메모리 예산을 보여 줍니다. 커밋 한도는 엄격한 오버커밋(`vm.overcommit_memory=2`)일 때만 적용됩니다.
 - **할당자 설정:** `mofu`는 `PYTORCH_CUDA_ALLOC_CONF`를 읽지 않습니다. 같은 ROCm Linux 머신에서 PyTorch 작업을 돌린다면 `expandable_segments`는 켜지 마세요. Linux 테스트에서 출력이 깨지고 HIP launch failure가 났습니다.
 - **이미지:** Windows 코덱이 없으므로 JPEG, PNG, BMP, GIF만 받습니다. WebP, TIFF, HEIC는 Windows에서만 됩니다.
+- **WSL2:** 아직 지원하지 않습니다. 시험해 보니 Qwen4 35B가 첫 요청에서 `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`으로 멈췄습니다. `HIP_LAUNCH_BLOCKING=1`을 켜면 동작하지만 생성 속도가 Windows의 3분의 1 이하로 떨어집니다.
 - **서버 종료:** `Ctrl+C`나 `SIGTERM`으로 `mofu serve`를 정상 종료합니다.
 
 ## 감사의 말과 라이선스
