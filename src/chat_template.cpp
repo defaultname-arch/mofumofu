@@ -194,11 +194,16 @@ std::string gemma_properties(const Object& properties) {
 }
 
 std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools,
-                             bool add_assistant, bool empty_thought, std::size_t* assistant_begin) {
+                             bool add_assistant, bool has_channel_thought, bool has_think_token, bool thinking,
+                             std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
+    const bool inject_think = has_channel_thought && has_think_token && thinking;
+    const bool empty_thought = has_channel_thought && !thinking;
     std::string out = "<bos>";
-    if (!system.empty() || !tools.empty()) {
-        out += "<|turn>system\n" + system;
+    if (inject_think || !system.empty() || !tools.empty()) {
+        out += "<|turn>system\n";
+        if (inject_think) out += "<|think|>\n";
+        out += system;
         for (const auto& tool : tools) {
             const auto& function = function_of(tool);
             out += "<|tool>declaration:" + name_of(tool) + "{description:" + gemma_string(description_of(&function));
@@ -214,6 +219,10 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
         }
         out += "<turn|>\n";
     }
+    std::size_t last_user = 0;
+    bool has_user = false;
+    for (std::size_t i = 0; i < turns.size(); ++i)
+        if (turns[i].role == "user") { last_user = i; has_user = true; }
     // Calls, their answers and the text that follows make up one model turn.
     bool open = false;
     for (std::size_t i = 0; i < turns.size(); ++i) {
@@ -227,6 +236,9 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
             open = false;
         }
         if (!open) out += "<|turn>" + std::string(m.role == "assistant" ? "model" : m.role) + "\n";
+        if (has_channel_thought && m.role == "assistant" && (!has_user || i > last_user) &&
+            m.reasoning && !m.reasoning->empty())
+            out += "<|channel>thought\n" + std::string(trim(*m.reasoning)) + "\n<channel|>";
         out += trim(m.content);
         for (const auto& call : m.calls) out += "<|tool_call>call:" + call.name + gemma_value(arguments_of(call)) + "<tool_call|>";
         open = m.role == "assistant" && !m.calls.empty();
@@ -236,9 +248,13 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
         } else if (!open) out += "<turn|>\n";
     }
     if (assistant_begin) *assistant_begin = out.size();
-    if (add_assistant && !open) {
-        out += "<|turn>model\n";
-        if (empty_thought) out += "<|channel>thought\n<channel|>";
+    if (add_assistant) {
+        if (!open) {
+            out += "<|turn>model\n";
+            if (empty_thought) out += "<|channel>thought\n<channel|>";
+        } else if (has_channel_thought && thinking && !turns.empty() && turns.back().role == "tool") {
+            out += "<|channel>thought\n";
+        }
     }
     return out;
 }
@@ -675,6 +691,32 @@ ReplyStyle reply_style(const Tokenizer& tokenizer) {
     return reply_style(tokenizer.chat_template(), tokenizer.architecture());
 }
 
+bool supports_thinking(std::string_view jinja, std::string_view family) {
+    if (qwen35_template(jinja)) return true;
+    try {
+        return select(jinja, family) == Template::Gemma4 && jinja.find("<|channel>thought") != jinja.npos;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+bool default_thinking(std::string_view jinja, std::string_view family) {
+    if (qwen35_template(jinja)) return jinja.find(qwen35_off) != jinja.npos;
+    try {
+        return select(jinja, family) == Template::Gemma4 && jinja.find("<|channel>thought") != jinja.npos;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+bool supports_thinking(const Tokenizer& tokenizer) {
+    return supports_thinking(tokenizer.chat_template(), tokenizer.architecture());
+}
+
+bool default_thinking(const Tokenizer& tokenizer) {
+    return default_thinking(tokenizer.chat_template(), tokenizer.architecture());
+}
+
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view jinja,
                         std::string_view family, bool add_assistant, std::span<const Value> tools,
                         std::size_t* assistant_begin, std::optional<double> effort, std::optional<bool> thinking) {
@@ -685,10 +727,14 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
         throw std::invalid_argument("unsupported Qwen3.5 chat template; use --no-chat-template for raw text");
     const auto type = select(jinja, family);
     if (type == Template::Inkling2) return inkling_chat(messages, tools, effort, assistant_begin);
+    const bool gemma_has_channel_thought = type == Template::Gemma4 && jinja.find("<|channel>thought") != jinja.npos;
+    const bool gemma_has_think_token = type == Template::Gemma4 && jinja.find("<|think|>") != jinja.npos;
+    const bool gemma_think = gemma_has_channel_thought && thinking.value_or(true);
     if (!tools.empty() || std::ranges::any_of(messages, [](const ChatMessage& m) { return m.role == "tool" || !m.calls.empty(); })) {
         switch (const auto style = reply_style(jinja, family)) {
         case ReplyStyle::Gemma:
-            return gemma_tools_chat(messages, tools, add_assistant, jinja.find("<|channel>thought") != jinja.npos, assistant_begin);
+            return gemma_tools_chat(messages, tools, add_assistant, gemma_has_channel_thought, gemma_has_think_token,
+                                    gemma_think, assistant_begin);
         case ReplyStyle::QwenXml:
         case ReplyStyle::HermesJson: return chatml_tools_chat(messages, tools, jinja, style, add_assistant, assistant_begin);
         case ReplyStyle::Mistral: return mistral_tools_chat(messages, tools);
@@ -705,8 +751,16 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
     const bool deepseek_chat = type == Template::DeepSeek && jinja.find("thinking_mode") != jinja.npos;
     std::string out;
     std::string system;
+    bool gemma_think_injected = false;
+    const bool inject_gemma_think = gemma_think && gemma_has_think_token;
     if (type == Template::Llama3) out = "<|begin_of_text|>";
-    if (type == Template::Gemma4) out = "<bos>";
+    if (type == Template::Gemma4) {
+        out = "<bos>";
+        if (inject_gemma_think && (messages.empty() || messages.front().role != "system")) {
+            out += "<|turn>system\n<|think|>\n<turn|>\n";
+            gemma_think_injected = true;
+        }
+    }
     if (type == Template::DeepSeek && jinja.find("begin▁of▁sentence") != jinja.npos)
         out = "<｜begin▁of▁sentence｜>";
     if (type == Template::Mistral15) {
@@ -772,6 +826,10 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
             continue;
         }
         header(role);
+        if (type == Template::Gemma4 && role == "system" && inject_gemma_think && !gemma_think_injected) {
+            out += "<|think|>\n";
+            gemma_think_injected = true;
+        }
         if (role == "user" && !system.empty()) { out += system + "\n\n"; system.clear(); }
         out += type == Template::Gemma || type == Template::Gemma4 || type == Template::Llama3
             ? trim(content) : std::string_view(content);
@@ -789,7 +847,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
     if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant) {
         header("assistant");
-        if (type == Template::Gemma4 && jinja.find("<|channel>thought") != jinja.npos)
+        if (gemma_has_channel_thought && !gemma_think)
             out += "<|channel>thought\n<channel|>";
         if (type == Template::ChatML && family == "qwen4exp") {
             if (jinja.find("<think>\\n\\n</think>") != jinja.npos) out += "<think>\n\n</think>\n\n";

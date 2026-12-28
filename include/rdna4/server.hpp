@@ -50,6 +50,8 @@ struct ServerModelInfo {
     std::vector<int> gpu_ids;
     std::vector<std::string> rationale;
     std::string vision_model; // Basename of the image encoder; empty without image input.
+    bool thinking_control = false; // Whether the chat template exposes an enable_thinking switch.
+    bool thinking_default = false; // Default state of that switch when chat_template_kwargs.enable_thinking is absent.
 };
 
 // One finished (or cancelled) request as seen by the inference worker.

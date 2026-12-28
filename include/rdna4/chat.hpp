@@ -27,12 +27,14 @@ ReplyStyle reply_style(std::string_view gguf_template, std::string_view family);
 // Tools are OpenAI function tools: {"type":"function","function":{"name":...,"description":...,"parameters":...}}.
 // Tool messages follow the assistant message whose calls they answer.
 // `effort` is the thinking effort from 0 to 0.99, 0.9 if absent (Inkling).
-// `thinking` asks for a reply with or without thoughts where the template has that switch (Qwen3.5), instead of its default.
+// `thinking` asks for a reply with or without thoughts where the template has that switch (Qwen3.5, Gemma 4), instead of its default.
 // Throws std::invalid_argument for a template without a known form for the request.
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view gguf_template,
                         std::string_view family, bool add_assistant = true, std::span<const json::Value> tools = {},
                         std::size_t* assistant_begin = nullptr, std::optional<double> effort = {},
                         std::optional<bool> thinking = {});
+bool supports_thinking(std::string_view gguf_template, std::string_view family);
+bool default_thinking(std::string_view gguf_template, std::string_view family);
 // The effort behind OpenAI's reasoning_effort (none, minimal, low, medium, high, xhigh, max). Throws std::invalid_argument.
 double thinking_effort(std::string_view level);
 

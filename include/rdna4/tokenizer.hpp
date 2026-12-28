@@ -52,5 +52,7 @@ private:
 std::string format_chat(const Tokenizer&, std::span<const ChatMessage> messages, bool add_assistant = true,
                         std::span<const json::Value> tools = {}, std::size_t* assistant_begin = nullptr,
                         std::optional<double> effort = {}, std::optional<bool> thinking = {});
+bool supports_thinking(const Tokenizer&);
+bool default_thinking(const Tokenizer&);
 ReplyStyle reply_style(const Tokenizer&);
 } // namespace rdna4

@@ -71,6 +71,10 @@ body.greeting #pose,body.greeting .say::after{display:none}
 .btn.ghost{background:transparent;border-color:transparent;color:var(--ink3)}
 .btn.ghost:hover{color:var(--ink);background:var(--sunk)}
 .btn.sm{padding:4px 10px;font-size:13px}
+.toggle{gap:7px;transition:background .15s,border-color .15s,color .15s}
+.toggle .tdot{width:8px;height:8px;border-radius:50%;background:var(--ink3);flex:none}
+.toggle[aria-checked=true]{background:var(--green-soft);border-color:var(--green);color:var(--green-ink)}
+.toggle[aria-checked=true] .tdot{background:var(--green)}
 .btn:disabled{opacity:.45;cursor:default}
 .pill{display:inline-flex;align-items:center;padding:1px 9px;border-radius:999px;font-size:12.5px;color:var(--ink2);white-space:nowrap;background:var(--sunk);font-variant-numeric:tabular-nums}
 .pill.hot{color:var(--red-ink);background:var(--red-soft)}

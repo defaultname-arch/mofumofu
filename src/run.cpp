@@ -574,15 +574,16 @@ static int text_console(Session& session, SpeculativeSession* spec, const Tokeni
                         const Provenance& provenance) {
     const auto base=(!messages.empty() && messages.front().role=="system")?std::size_t{1}:0;
     unsigned pass=0;
-    // Inkling frames thought and answer in segments of their own: the answer goes to stdout, the thought to stderr.
-    const bool segments=!raw && reply_style(tokenizer.chat_template(),tokenizer.architecture())==ReplyStyle::Inkling2;
+    // Models that frame thought and answer in segments of their own: the answer goes to stdout, the thought to stderr.
+    const auto style=reply_style(tokenizer);
+    const bool segments=!raw && (style==ReplyStyle::Inkling2 || (style==ReplyStyle::Gemma && supports_thinking(tokenizer)));
     if(segments)
-        for(const auto marker:ReplyParser::visible(ReplyStyle::Inkling2,false))
+        for(const auto marker:ReplyParser::visible(style,false))
             if(const auto id=tokenizer.encode(marker,false);id.size()==1) request.visible_tokens.push_back(id.front());
     const auto respond=[&] {
         const auto before=json_out.empty()?Mem{}:mem_sample();
         std::string answer, thought;
-        ReplyParser parser(ReplyStyle::Inkling2,{},{
+        ReplyParser parser(style,{},{
             [&](std::string_view piece) {
                 if(answer.empty() && !thought.empty()) std::cerr<<'\n'<<std::flush;
                 answer+=piece;

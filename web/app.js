@@ -115,6 +115,7 @@ function renderTop(){
   $("#specPill").hidden=!m.speculative_active;
   $("#specPill").title=m.draft_model?"Draft: "+m.draft_model:"";
   paintAttach();
+  paintThink();
   const g=status.hardware.gpus,used=g.filter(x=>m.gpu_ids.includes(x.hip_ordinal));
   const list=used.length?used:g;
   if(list.length){let u=0,t=0;for(const x of list){u+=x.vram_total-x.vram_free;t+=x.vram_total}$("#sVram").textContent=(u/GiB).toFixed(1)+"/"+(t/GiB).toFixed(0)+" GiB"}
@@ -208,12 +209,13 @@ function renderApi(){
   const o=location.origin,model=status?status.model.name:"model",auth=authOn;
   const EP=[["GET","/health","liveness and model id"],["GET","/v1/models","OpenAI model list"],["POST","/v1/chat/completions","chat, streaming with \"stream\": true"],["POST","/v1/completions","raw text completion"],["GET","/api/status","live hardware, metrics and recent turns (this dashboard)"]];
   $("#eps").innerHTML=EP.map(([m,p,d])=>`<span class="m${m==="GET"?"":" p"}">${m}</span><div><code>${esc(o+p)}</code><br><span>${esc(d)}</span></div>`).join("");
-  const body=JSON.stringify({model,stream:true,messages:[{role:"user",content:"Hello"}]});
+  const body=JSON.stringify(Object.assign({model,stream:true,messages:[{role:"user",content:"Hello"}]},canThink()?{chat_template_kwargs:{enable_thinking:thinkNow()}}:{}));
   const ah=auth?' `\n  -H "Authorization: Bearer $env:MOFU_API_KEY"':"";
+  const pyThink=canThink()?`\n    extra_body={"chat_template_kwargs": {"enable_thinking": ${thinkNow()?"True":"False"}}},`:"";
   const S=[
     ["curl.exe · PowerShell 7.3+",`curl.exe -N ${o}/v1/chat/completions \`\n  -H "Content-Type: application/json"${ah} \`\n  -d '${body}'`],
-    ["PowerShell · Invoke-RestMethod (also Windows PowerShell 5.1)",`$body = @{\n  model = '${model.replace(/'/g,"''")}'\n  max_tokens = 256\n  messages = @(@{ role = 'user'; content = 'Hello' })\n} | ConvertTo-Json -Depth 4\n$r = Invoke-RestMethod ${o}/v1/chat/completions -Method Post \`\n  -ContentType 'application/json; charset=utf-8'${auth?' `\n  -Headers @{ Authorization = "Bearer $env:MOFU_API_KEY" }':""} \`\n  -Body ([Text.Encoding]::UTF8.GetBytes($body))\n$r.choices[0].message.content\n$r.timings`],
-    ["Python · openai SDK (streaming)",`import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${o}/v1", api_key=os.environ.get("MOFU_API_KEY", "none"))\nstream = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n    temperature=0,\n    stream=True,\n)\nfor chunk in stream:\n    if chunk.choices and chunk.choices[0].delta.content:\n        print(chunk.choices[0].delta.content, end="", flush=True)\nprint()`],
+    ["PowerShell · Invoke-RestMethod (also Windows PowerShell 5.1)",`$body = @{\n  model = '${model.replace(/'/g,"''")}'\n  max_tokens = 256\n  messages = @(@{ role = 'user'; content = 'Hello' })${canThink()?`\n  chat_template_kwargs = @{ enable_thinking = $${thinkNow()?"true":"false"} }`:""}\n} | ConvertTo-Json -Depth 4\n$r = Invoke-RestMethod ${o}/v1/chat/completions -Method Post \`\n  -ContentType 'application/json; charset=utf-8'${auth?' `\n  -Headers @{ Authorization = "Bearer $env:MOFU_API_KEY" }':""} \`\n  -Body ([Text.Encoding]::UTF8.GetBytes($body))\n$r.choices[0].message.content\n$r.timings`],
+    ["Python · openai SDK (streaming)",`import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${o}/v1", api_key=os.environ.get("MOFU_API_KEY", "none"))\nstream = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n    temperature=0,${pyThink}\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta if chunk.choices else None\n    if delta and getattr(delta, "reasoning_content", None):\n        print(delta.reasoning_content, end="", flush=True)\n    if delta and delta.content:\n        print(delta.content, end="", flush=True)\nprint()`],
     ...(canSee()?[["Python · ask about an image",`import base64\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${o}/v1", api_key="${auth?"YOUR_KEY":"none"}")\nimage = base64.b64encode(open("photo.jpg", "rb").read()).decode()\nanswer = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": [\n        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},\n        {"type": "text", "text": "What is in this picture?"},\n    ]}],\n)\nprint(answer.choices[0].message.content)`]]:[]),
     ["Live status",`curl.exe ${o}/api/status${auth?' -H "Authorization: Bearer $env:MOFU_API_KEY"':""}`]
   ];
@@ -315,6 +317,11 @@ const sysEl=$("#sys");sysEl.value=store.get("system","");sysEl.oninput=()=>store
 const formatEl=$("#responseFormat");
 formatEl.value=store.get("responseFormat","text")==="json_object"?"json_object":"text";
 formatEl.onchange=()=>store.set("responseFormat",formatEl.value);
+const canThink=()=>!!(status&&status.model.thinking_control);
+function thinkDefault(){return status&&typeof status.model.thinking_default==="boolean"?status.model.thinking_default:true}
+function thinkNow(){const s=store.get("thinking",null);return typeof s==="boolean"?s:thinkDefault()}
+function paintThink(){const b=$("#thinkingBtn"),on=thinkNow();b.hidden=!canThink();b.setAttribute("aria-checked",String(on));b.lastElementChild.textContent=on?"Thinking: On":"Thinking: Off"}
+$("#thinkingBtn").onclick=()=>{const next=!thinkNow();store.set("thinking",next);paintThink();if(!$("#view-api").hidden)renderApi();toast(next?"Thinking on":"Thinking off")};
 $("#sideBtn").onclick=()=>{const g=$("#chatGrid"),c=g.classList.toggle("collapsed");$("#sideBtn").textContent=c?"Show settings":"Hide settings";$("#sideBtn").setAttribute("aria-expanded",String(!c));store.set("sideCollapsed",c)};
 if(store.get("sideCollapsed",false))$("#sideBtn").click();
 
@@ -446,6 +453,7 @@ function conversation(){
 async function run(a){
   const body=Object.assign({model:status?status.model.name:"model",stream:true,messages:conversation()},sampling());
   body.response_format={type:formatEl.value};
+  if(canThink())body.chat_template_kwargs={enable_thinking:thinkNow()};
   controller=new AbortController();setGenerating(true);
   a.specLoaded=!!(status&&status.model.speculative_active);setPhase("loading");
   const tick=setInterval(paintPhase,200);

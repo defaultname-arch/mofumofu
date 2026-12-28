@@ -118,11 +118,66 @@ void prompt_tests() {
     }
 }
 
+void gemma_thinking_tests() {
+    constexpr std::string_view tpl = "<|turn> <|think|> <|channel>thought";
+    constexpr std::string_view tpl_no_tok = "<|turn> <|channel>thought";
+    REQUIRE(supports_thinking(tpl, "gemma4") && default_thinking(tpl, "gemma4"));
+    REQUIRE(supports_thinking(tpl_no_tok, "gemma4") && default_thinking(tpl_no_tok, "gemma4"));
+    REQUIRE(!supports_thinking("<|turn>", "gemma4") && !default_thinking("<|turn>", "gemma4"));
+    REQUIRE(!supports_thinking("<|im_start|>", "qwen") && !default_thinking("<|im_start|>", "qwen"));
+
+    const std::vector<ChatMessage> simple{{"user", "hi"}};
+    const std::vector<ChatMessage> with_sys{{"system", "be brief"}, {"user", "hi"}};
+    const std::vector<ChatMessage> two_sys{{"system", "first"}, {"system", "second"}, {"user", "hi"}};
+    // Default is on: injects <|think|>\n in the first system turn and omits empty <|channel>thought\n<channel|>.
+    REQUIRE(format_chat(simple, tpl, "gemma4", true) ==
+            "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
+    REQUIRE(format_chat(simple, tpl, "gemma4", true, {}, nullptr, {}, true) ==
+            format_chat(simple, tpl, "gemma4", true));
+    REQUIRE(format_chat(simple, tpl, "gemma4", false) ==
+            "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n");
+    REQUIRE(format_chat(with_sys, tpl, "gemma4", true) ==
+            "<bos><|turn>system\n<|think|>\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
+    REQUIRE(format_chat(two_sys, tpl, "gemma4", true) ==
+            "<bos><|turn>system\n<|think|>\nfirst<turn|>\n<|turn>system\nsecond<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
+    // Explicit off: no <|think|>\n, appends empty thought channel to skip thinking.
+    REQUIRE(format_chat(simple, tpl, "gemma4", true, {}, nullptr, {}, false) ==
+            "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+    REQUIRE(format_chat(with_sys, tpl, "gemma4", true, {}, nullptr, {}, false) ==
+            "<bos><|turn>system\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+    REQUIRE(format_chat(simple, tpl, "gemma4", false, {}, nullptr, {}, false) ==
+            "<bos><|turn>user\nhi<turn|>\n");
+    // Without <|think|> in the template, do not inject an unknown token.
+    REQUIRE(format_chat(simple, tpl_no_tok, "gemma4", true) ==
+            "<bos><|turn>user\nhi<turn|>\n<|turn>model\n");
+    REQUIRE(format_chat(simple, tpl_no_tok, "gemma4", true, {}, nullptr, {}, false) ==
+            "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+    // Tool-call loop: <|think|>\n with tools, current-turn reasoning kept, trailing tool_response opens thought when on.
+    const std::vector<ChatMessage> tool_chat{
+        {"user", "q1"},
+        {"assistant", "a1", {}, {}, "old thought"},
+        {"user", "q2"},
+        {"assistant", "", {{"1", "f", R"({"s":"x"})"}}, {}, "plan"},
+        {"tool", "r", {}, "f"}};
+    const auto on_tools = format_chat(tool_chat, tpl, "gemma4", true, tools);
+    REQUIRE(on_tools.starts_with("<bos><|turn>system\n<|think|>\n<|tool>declaration:"));
+    REQUIRE(on_tools.find("old thought") == on_tools.npos);
+    REQUIRE(on_tools.find("<|turn>model\n<|channel>thought\nplan\n<channel|><|tool_call>call:f{s:<|\"|>x<|\"|>}<tool_call|>") != on_tools.npos);
+    REQUIRE(on_tools.ends_with("<|tool_response>response:f{value:<|\"|>r<|\"|>}<tool_response|><|channel>thought\n"));
+    const auto off_tools = format_chat(tool_chat, tpl, "gemma4", true, tools, nullptr, {}, false);
+    REQUIRE(off_tools.starts_with("<bos><|turn>system\n<|tool>declaration:"));
+    REQUIRE(off_tools.ends_with("<|tool_response>response:f{value:<|\"|>r<|\"|>}<tool_response|>"));
+    // Streaming parser splits Gemma 4 reasoning from final answer.
+    const auto parsed = parse(ReplyStyle::Gemma, "<|channel>thought\nstep 1\n<channel|>final answer");
+    REQUIRE(parsed.reasoning == "step 1" && parsed.text == "final answer" && parsed.calls.empty());
+}
+
 int main() {
     try {
         call_tests();
         text_tests();
         prompt_tests();
+        gemma_thinking_tests();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

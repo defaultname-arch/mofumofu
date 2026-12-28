@@ -538,7 +538,8 @@ std::string status_json(const ServerStatusSnapshot& s) {
     for (const auto& turn : s.history) history.push_back(turn_json(turn));
     Object model{{"name", m.model_name}, {"file", m.file_name.empty() ? m.model_name : m.file_name}, {"family", m.family}, {"context", integer(m.context)},
         {"max_batch", integer(m.max_batch)}, {"vocab_size", integer(m.vocab_size)},
-        {"draft_model", m.draft_model}, {"vision_model", m.vision_model}, {"speculative_active", m.speculative_active}, {"mode", m.mode},
+        {"draft_model", m.draft_model}, {"vision_model", m.vision_model}, {"speculative_active", m.speculative_active},
+        {"thinking_control", m.thinking_control}, {"thinking_default", m.thinking_default}, {"mode", m.mode},
         {"threads", integer(m.threads)}, {"cpu_isa", m.cpu_isa}, {"gpu_ids", std::move(gpu_ids)},
         {"rationale", std::move(rationale)}};
     Object hardware{{"known", s.hardware_known}, {"gpus", std::move(gpus)},
@@ -616,6 +617,8 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         auto snapshot = status_ ? status_() : ServerStatusSnapshot{};
         if (snapshot.model.model_name.empty()) snapshot.model.model_name = model_;
         if (!snapshot.model.context) snapshot.model.context = context_;
+        snapshot.model.thinking_control = supports_thinking(tokenizer_);
+        snapshot.model.thinking_default = default_thinking(tokenizer_);
         return HttpResponse{200, status_json(snapshot)};
     }
     if (request.method == "GET" && request.path == "/health")
@@ -685,6 +688,7 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         std::string text;
         std::vector<ChatMessage> chat;
         std::optional<double> effort;
+        std::optional<bool> thinking;
         if (completion.chat) {
             const auto& messages = require<Array>(field(object, "messages"), "messages must be an array");
             if (messages.empty()) throw std::invalid_argument("messages must not be empty");
@@ -734,7 +738,6 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             }
             match_answers(chat, answered);
             // As in llama.cpp and vLLM. Templates without the switch ignore it.
-            std::optional<bool> thinking;
             if (const auto* extra = option(object, "chat_template_kwargs"))
                 if (const auto* on = option(require<Object>(extra, "chat_template_kwargs must be an object"), "enable_thinking"))
                     thinking = require<bool>(on, "enable_thinking must be a boolean");
@@ -767,7 +770,7 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             text = require<std::string>(prompt, "prompt must be a string");
         }
         generation.prompt_tokens = tokenizer_.encode_prompt(text);
-        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools, effort);
+        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools, effort, thinking);
         if (vision_) place_images(generation, image_token_);
         const auto prompt = generation.prompt_tokens.size();
         if (tokenize) return response(200, {{"prompt_tokens", integer(prompt)}});

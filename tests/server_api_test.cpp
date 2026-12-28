@@ -93,6 +93,45 @@ struct Fixture {
         REQUIRE(out.good());
         return Tokenizer::load(path);
     }
+
+    Tokenizer gemma_tokenizer() const {
+        const auto path = dir / "gemma4.gguf";
+        std::ofstream out(path, std::ios::binary);
+        out.write("GGUF", 4);
+        put(out, 3u);
+        put<std::uint64_t>(out, 0);
+        put<std::uint64_t>(out, 9);
+        const auto metadata = [&](std::string_view key, std::string_view value) {
+            put_string(out, key); put(out, 8u); put_string(out, value);
+        };
+        const auto token_id = [&](std::string_view key, Id value) {
+            put_string(out, key); put(out, 4u); put(out, value);
+        };
+        metadata("general.architecture", "gemma4");
+        metadata("tokenizer.ggml.model", "gemma4");
+        metadata("tokenizer.chat_template", "<|turn> <|think|> <|channel>thought");
+        put_string(out, "tokenizer.ggml.add_space_prefix");
+        put(out, 7u);
+        put(out, std::uint8_t{0});
+        token_id("tokenizer.ggml.bos_token_id", 1);
+        token_id("tokenizer.ggml.eos_token_id", 2);
+        token_id("tokenizer.ggml.unknown_token_id", 0);
+        put_string(out, "tokenizer.ggml.tokens");
+        put(out, 9u);
+        put(out, 8u);
+        const std::vector<std::string_view> pieces{"<unk>", "<bos>", "<eos>", "<|think|>", "<|channel>", "<channel|>",
+            "<|turn>", "<turn|>", "\n", "system", "user", "model", "thought", "hi"};
+        put<std::uint64_t>(out, pieces.size());
+        for (const auto piece : pieces) put_string(out, piece);
+        put_string(out, "tokenizer.ggml.token_type");
+        put(out, 9u);
+        put(out, 5u);
+        put<std::uint64_t>(out, pieces.size());
+        for (std::int32_t ty : {2, 3, 3, 3, 4, 4, 3, 3, 1, 1, 1, 1, 1, 1}) put(out, ty);
+        out.close();
+        REQUIRE(out.good());
+        return Tokenizer::load(path);
+    }
 };
 
 const Value& member(const Value& object, const char* name) {
@@ -127,7 +166,8 @@ bool has(const Value& object, const char* name) {
 void check_status_shape(const Value& status) {
     for (const auto* key : {"version", "model", "hardware", "metrics", "history"}) REQUIRE(has(status, key));
     for (const auto* key : {"name", "file", "family", "context", "max_batch", "vocab_size", "draft_model",
-             "vision_model", "speculative_active", "mode", "threads", "cpu_isa", "gpu_ids", "rationale"})
+             "vision_model", "speculative_active", "thinking_control", "thinking_default", "mode", "threads",
+             "cpu_isa", "gpu_ids", "rationale"})
         REQUIRE(has(member(status, "model"), key));
     for (const auto* key : {"busy", "pending_requests", "total_requests", "total_prompt_tokens",
              "total_generated_tokens", "uptime_seconds", "last_pp_tok_s", "last_tg_tok_s", "last_ttft_ms",
@@ -150,6 +190,7 @@ void dashboard_tests() {
     REQUIRE(html.find("</html>") != html.npos && html.find("mofu") != html.npos);
     REQUIRE(html.find("/api/status") != html.npos && html.find("/v1/chat/completions") != html.npos);
     REQUIRE(html.find("id=\"responseFormat\"") != html.npos && html.find("body.response_format={type:formatEl.value}") != html.npos);
+    REQUIRE(html.find("id=\"thinkingBtn\"") != html.npos && html.find("chat_template_kwargs={enable_thinking:thinkNow()}") != html.npos);
     REQUIRE(html.find("KV hit ") != html.npos && html.find("kvHit(t)") != html.npos);
     std::string lower(html);
     for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -1324,6 +1365,36 @@ int main() try {
     status_server_tests(tokenizer);
     queue_tests(tokenizer);
     disconnect_tests(tokenizer);
+    const auto gemma_thinking_api_tests = [](const Tokenizer& gemma) {
+        OpenAiApi api(gemma, "gemma4-fixture", 1024, "key");
+        const auto st = std::get<HttpResponse>(api.prepare({"GET", "/api/status", "Bearer key", {}}));
+        REQUIRE(st.status == 200);
+        const auto status = json::parse(st.body);
+        check_status_shape(status);
+        const auto& model = member(status, "model");
+        REQUIRE(std::get<bool>(member(model, "thinking_control").data));
+        REQUIRE(std::get<bool>(member(model, "thinking_default").data));
+
+        const auto req_def = std::get<CompletionRequest>(api.prepare({"POST", "/v1/chat/completions", "Bearer key",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4})"}));
+        const auto req_on = std::get<CompletionRequest>(api.prepare({"POST", "/v1/chat/completions", "Bearer key",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"chat_template_kwargs":{"enable_thinking":true}})"}));
+        const auto req_off = std::get<CompletionRequest>(api.prepare({"POST", "/v1/chat/completions", "Bearer key",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"chat_template_kwargs":{"enable_thinking":false}})"}));
+        // Default equals explicit enable_thinking:true and contains <|think|> (token 3).
+        REQUIRE(req_def.generation.prompt_tokens == req_on.generation.prompt_tokens);
+        REQUIRE(std::ranges::find(req_def.generation.prompt_tokens, 3) != req_def.generation.prompt_tokens.end());
+        REQUIRE(req_def.generation.reply_header == 3); // <|turn> model \n
+        // Explicit enable_thinking:false omits <|think|> (3) and appends <|channel> thought \n <channel|> (4, 12, 8, 5).
+        REQUIRE(std::ranges::find(req_off.generation.prompt_tokens, 3) == req_off.generation.prompt_tokens.end());
+        REQUIRE(std::ranges::find(req_off.generation.prompt_tokens, 4) != req_off.generation.prompt_tokens.end());
+        REQUIRE(std::ranges::find(req_off.generation.prompt_tokens, 5) != req_off.generation.prompt_tokens.end());
+        REQUIRE(req_off.generation.reply_header == 7); // <|turn> model \n <|channel> thought \n <channel|>
+        // Both <|channel> and <channel|> are visible tokens.
+        REQUIRE(std::ranges::find(req_def.generation.visible_tokens, 4) != req_def.generation.visible_tokens.end());
+        REQUIRE(std::ranges::find(req_def.generation.visible_tokens, 5) != req_def.generation.visible_tokens.end());
+    };
+    gemma_thinking_api_tests(fixture.gemma_tokenizer());
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
