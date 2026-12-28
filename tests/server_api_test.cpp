@@ -126,7 +126,7 @@ bool has(const Value& object, const char* name) {
 
 void check_status_shape(const Value& status) {
     for (const auto* key : {"version", "model", "hardware", "metrics", "history"}) REQUIRE(has(status, key));
-    for (const auto* key : {"name", "family", "context", "max_batch", "vocab_size", "draft_model",
+    for (const auto* key : {"name", "file", "family", "context", "max_batch", "vocab_size", "draft_model",
              "vision_model", "speculative_active", "mode", "threads", "cpu_isa", "gpu_ids", "rationale"})
         REQUIRE(has(member(status, "model"), key));
     for (const auto* key : {"busy", "pending_requests", "total_requests", "total_prompt_tokens",
@@ -216,6 +216,7 @@ void telemetry_tests() {
     const auto status = json::parse(status_json(snapshot));
     check_status_shape(status);
     REQUIRE(str(member(status, "version")) == "9.9.9" && str(member(member(status, "model"), "mode")) == "dual-gpu");
+    REQUIRE(str(member(member(status, "model"), "file")) == "fixture"); // Without an alias.
     const auto& gpu = first(member(member(status, "hardware"), "gpus"));
     REQUIRE(str(member(gpu, "arch")) == "gfx1201" && num(member(gpu, "wddm_usage")) == double(12ull << 30));
     REQUIRE(member(status, "history").get_if<Value::Array>()->size() == ServerTelemetry::history_limit);
@@ -1189,6 +1190,8 @@ void status_server_tests(const Tokenizer& tokenizer) {
     std::atomic<unsigned> queries{0};
     ServerModelInfo info;
     info.version = "1.2.3";
+    info.model_name = "fixture"; // An alias.
+    info.file_name = "weights.gguf";
     info.family = "fixture-family";
     info.cpu_isa = "AVX-512";
     Server server({.port = 0, .info = info, .hardware_provider = [&] {
@@ -1214,6 +1217,9 @@ void status_server_tests(const Tokenizer& tokenizer) {
     check_status_shape(status);
     REQUIRE(str(member(status, "version")) == "1.2.3");
     REQUIRE(str(member(member(status, "model"), "family")) == "fixture-family");
+    REQUIRE(str(member(member(status, "model"), "name")) == "fixture" && str(member(member(status, "model"), "file")) == "weights.gguf");
+    const auto models = json::parse(http_body(get(http_request("GET", "/v1/models")), 200));
+    REQUIRE(str(member(first(member(models, "data")), "id")) == "fixture");
     REQUIRE(str(member(member(status, "model"), "cpu_isa")) == "AVX-512");
     REQUIRE(num(member(member(status, "model"), "context")) == 64);
     REQUIRE(!std::get<bool>(member(member(status, "model"), "speculative_active").data));

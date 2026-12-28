@@ -536,7 +536,7 @@ std::string status_json(const ServerStatusSnapshot& s) {
             {"wddm_nonlocal_usage", integer(g.wddm_nonlocal_usage)}});
     }
     for (const auto& turn : s.history) history.push_back(turn_json(turn));
-    Object model{{"name", m.model_name}, {"family", m.family}, {"context", integer(m.context)},
+    Object model{{"name", m.model_name}, {"file", m.file_name.empty() ? m.model_name : m.file_name}, {"family", m.family}, {"context", integer(m.context)},
         {"max_batch", integer(m.max_batch)}, {"vocab_size", integer(m.vocab_size)},
         {"draft_model", m.draft_model}, {"vision_model", m.vision_model}, {"speculative_active", m.speculative_active}, {"mode", m.mode},
         {"threads", integer(m.threads)}, {"cpu_isa", m.cpu_isa}, {"gpu_ids", std::move(gpu_ids)},

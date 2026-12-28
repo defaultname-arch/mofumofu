@@ -184,6 +184,8 @@ curl.exe -s http://127.0.0.1:8080/v1/chat/completions `
 
 OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니다. 서버에 `--api-key`를 설정했다면 같은 키를, 설정하지 않았다면 `api_key="local"` 같은 임의의 값을 넣으면 됩니다.
 
+API의 모델 이름은 기본적으로 파일 이름입니다. `--alias 이름`으로 고정하면 모델을 바꿔 실행해도 클라이언트 설정을 그대로 쓸 수 있습니다. 예: `mofu serve model.gguf --alias my-model`. 요청에 적힌 모델 이름은 검사하지 않습니다.
+
 <details>
 <summary>요청 호환 범위와 브라우저 접근</summary>
 

@@ -502,7 +502,7 @@ async function probeAuth(){
 function renderTop(){
   const m=status.model;
   $("#ver").textContent="v"+status.version;
-  $("#modelName").textContent=m.name||"—";$("#modelName").title=m.name+(m.family?" · "+m.family:"");
+  $("#modelName").textContent=m.name||"—";$("#modelName").title=(m.file||m.name)+(m.family?" · "+m.family:"");
   $("#modePill").textContent=(m.mode==="dual-gpu"?"Two RDNA 4 GPUs":"One RDNA 4 GPU");
   $("#specPill").hidden=!m.speculative_active;
   $("#specPill").title=m.draft_model?"Draft: "+m.draft_model:"";
@@ -543,15 +543,15 @@ function renderDash(){
     return `<div class="card"><div class="ghead"><span class="gname">${esc(g.name||"GPU")}</span><span class="pill">${esc(g.arch)}</span>${role}${g.drives_display?'<span class="pill">Display</span>':""}<span class="grow"></span><span class="sub mono">HIP ${g.hip_ordinal}</span></div>`+
       meter("Dedicated VRAM",g.vram_total-g.vram_free,g.vram_total)+
       meter("WDDM local budget",g.wddm_usage,g.wddm_budget,g.wddm_known)+
-      meter("WDDM non-local (pinned host)",g.wddm_nonlocal_usage,g.wddm_nonlocal_budget,g.wddm_nonlocal_known)+"</div>";
 )MOFUUI",
-R"MOFUUI(  }).join(""):`<div class="card"><div class="nodata">${s.hardware.known?"No RDNA 4 GPU reported by HIP.":"Hardware telemetry is not available on this server."}</div></div>`;
+R"MOFUUI(      meter("WDDM non-local (pinned host)",g.wddm_nonlocal_usage,g.wddm_nonlocal_budget,g.wddm_nonlocal_known)+"</div>";
+  }).join(""):`<div class="card"><div class="nodata">${s.hardware.known?"No RDNA 4 GPU reported by HIP.":"Hardware telemetry is not available on this server."}</div></div>`;
   const h=s.hardware.host;
   $("#host").innerHTML=`<dl class="kv"><dt>CPU ISA</dt><dd>${esc(m.cpu_isa||"—")}</dd><dt>Worker threads</dt><dd>${fint(m.threads)}${h.logical_threads?" of "+fint(h.logical_threads)+" logical":""}</dd></dl>`+
     meter("System RAM in use",h.ram_total-h.ram_available,h.ram_total,!!h.ram_total," · "+fb(h.ram_available)+" free")+
     meter("Commit charge",h.commit_limit-h.commit_available,h.commit_limit,!!h.commit_limit," · "+fb(h.commit_available)+" available");
   const rat=(m.rationale||[]).length?`<details><summary>Planner rationale (${m.rationale.length})</summary><ul>${m.rationale.map(r=>"<li>"+esc(r)+"</li>").join("")}</ul></details>`:"";
-  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.name)}</dd><dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd></dl>`+rat;
+  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.file||m.name)}</dd>${m.file&&m.file!==m.name?`<dt>Name in the API</dt><dd>${esc(m.name)}</dd>`:""}<dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd></dl>`+rat;
   chart("#chTg",s.history,"tg_tok_s","Generation speed",1,720,230);
   chart("#chPp",s.history,"pp_tok_s","Prompt reading speed",0,560,190);
   table(s.history);
@@ -610,10 +610,10 @@ function renderApi(){
     ...(canSee()?[["Python · ask about an image",`import base64\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${o}/v1", api_key="${auth?"YOUR_KEY":"none"}")\nimage = base64.b64encode(open("photo.jpg", "rb").read()).decode()\nanswer = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": [\n        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},\n        {"type": "text", "text": "What is in this picture?"},\n    ]}],\n)\nprint(answer.choices[0].message.content)`]]:[]),
     ["Live status",`curl.exe ${o}/api/status${auth?' -H "Authorization: Bearer $env:MOFU_API_KEY"':""}`]
   ];
-  $("#snips").innerHTML=S.map(([t,c])=>`<div class="code snip"><div class="hd"><span>${esc(t)}</span><button class="btn sm ghost" data-copy>Copy</button></div><pre><code>${esc(c)}</code></pre></div>`).join("");
-}
 )MOFUUI",
-R"MOFUUI(/* ---------- markdown (escape first, then a small block/inline grammar) ---------- */
+R"MOFUUI(  $("#snips").innerHTML=S.map(([t,c])=>`<div class="code snip"><div class="hd"><span>${esc(t)}</span><button class="btn sm ghost" data-copy>Copy</button></div><pre><code>${esc(c)}</code></pre></div>`).join("");
+}
+/* ---------- markdown (escape first, then a small block/inline grammar) ---------- */
 function inline(s){
   const codes=[];
   s=s.replace(/`([^`\n]+)`/g,(_,c)=>{codes.push(c);return"\u0000"+(codes.length-1)+"\u0000"});
@@ -720,11 +720,11 @@ input.addEventListener("input",autosize);
 input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();send()}});
 $("#sendBtn").onclick=send;
 $("#stopBtn").onclick=()=>controller&&controller.abort();
-$("#newChat").onclick=()=>{if(generating&&controller)controller.abort();msgs=[];shots=[];paintShots();render();input.focus()};
+)MOFUUI",
+R"MOFUUI($("#newChat").onclick=()=>{if(generating&&controller)controller.abort();msgs=[];shots=[];paintShots();render();input.focus()};
 
 /* ---------- images: file button, paste, drop ---------- */
-)MOFUUI",
-R"MOFUUI(const MAX_SHOTS=32,SHOT_SIDE=2560; // The server shrinks images further; this only keeps requests small.
+const MAX_SHOTS=32,SHOT_SIDE=2560; // The server shrinks images further; this only keeps requests small.
 let shots=[];
 const canSee=()=>!!(status&&status.model.vision_model);
 function paintAttach(){$("#attachBtn").hidden=!canSee()}
@@ -815,9 +815,9 @@ thread.addEventListener("click",e=>{
   const s=e.target.closest("[data-start]");
   if(s){if(!generating){input.value=STARTERS[+s.dataset.start][1];autosize();send()}return}
   const b=e.target.closest("[data-act]");if(!b)return;const i=+b.dataset.i;
-  if(b.dataset.act==="copy")copyText(msgs[i].content);
 )MOFUUI",
-R"MOFUUI(  if(b.dataset.act==="regen"&&!generating){msgs.splice(i,1);const a={role:"assistant",content:"",streaming:true};msgs.push(a);render();run(a)}
+R"MOFUUI(  if(b.dataset.act==="copy")copyText(msgs[i].content);
+  if(b.dataset.act==="regen"&&!generating){msgs.splice(i,1);const a={role:"assistant",content:"",streaming:true};msgs.push(a);render();run(a)}
 });
 function setGenerating(on){generating=on;$("#sendBtn").hidden=on;$("#stopBtn").hidden=!on;setConn();if(!on)$("#live").textContent=""}
 const HINTS={400:"The server rejected this request as unsupported or invalid (for example tools or n > 1).",401:"This server needs an API key: use the API key button.",403:"Open this page via http://localhost or 127.0.0.1, or restart mofu serve with --allow-origin or --api-key.",404:"Unknown endpoint: is this a mofu server?",413:"The conversation exceeds the server's request size limit. Start a new chat.",503:"The server is busy or shutting down. Try again shortly."};

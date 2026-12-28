@@ -110,7 +110,7 @@ async function probeAuth(){
 function renderTop(){
   const m=status.model;
   $("#ver").textContent="v"+status.version;
-  $("#modelName").textContent=m.name||"—";$("#modelName").title=m.name+(m.family?" · "+m.family:"");
+  $("#modelName").textContent=m.name||"—";$("#modelName").title=(m.file||m.name)+(m.family?" · "+m.family:"");
   $("#modePill").textContent=(m.mode==="dual-gpu"?"Two RDNA 4 GPUs":"One RDNA 4 GPU");
   $("#specPill").hidden=!m.speculative_active;
   $("#specPill").title=m.draft_model?"Draft: "+m.draft_model:"";
@@ -158,7 +158,7 @@ function renderDash(){
     meter("System RAM in use",h.ram_total-h.ram_available,h.ram_total,!!h.ram_total," · "+fb(h.ram_available)+" free")+
     meter("Commit charge",h.commit_limit-h.commit_available,h.commit_limit,!!h.commit_limit," · "+fb(h.commit_available)+" available");
   const rat=(m.rationale||[]).length?`<details><summary>Planner rationale (${m.rationale.length})</summary><ul>${m.rationale.map(r=>"<li>"+esc(r)+"</li>").join("")}</ul></details>`:"";
-  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.name)}</dd><dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd></dl>`+rat;
+  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.file||m.name)}</dd>${m.file&&m.file!==m.name?`<dt>Name in the API</dt><dd>${esc(m.name)}</dd>`:""}<dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd></dl>`+rat;
   chart("#chTg",s.history,"tg_tok_s","Generation speed",1,720,230);
   chart("#chPp",s.history,"pp_tok_s","Prompt reading speed",0,560,190);
   table(s.history);

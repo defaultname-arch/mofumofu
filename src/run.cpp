@@ -686,10 +686,13 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
                        const Tokenizer& tokenizer, const fs::path& model, const InferenceOptions& inference) {
     const auto host=options.host;
     const bool open_to_network=options.api_key.empty() && host!="127.0.0.1" && host!="localhost" && host!="::1" && host!="[::1]";
-    options.info.model_name=path_text(model.filename());
+    // Clients see the alias if there is one, the dashboard the file too.
+    options.info.file_name=path_text(model.filename());
+    if(options.info.model_name.empty()) options.info.model_name=options.info.file_name;
+    const auto name=options.info.model_name;
     options.info.context=inference.context;
     options.hardware_provider=[] { return hardware(); };
-    Server server(std::move(options),session,tokenizer,path_text(model.filename()),inference.context,spec);
+    Server server(std::move(options),session,tokenizer,name,inference.context,spec);
     stop_server.store(false,std::memory_order_relaxed);
 #ifdef _WIN32
     if(!SetConsoleCtrlHandler(handle_server_interrupt,TRUE))
@@ -714,7 +717,8 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
     });
     std::cerr<<"Listening on "<<host<<':'<<server.port()<<" (Ctrl+C to stop)\n"
              <<"Web UI and dashboard: "<<browse_url(host,server.port())
-             <<"  |  OpenAI API: "<<browse_url(host,server.port())<<"v1\n";
+             <<"  |  OpenAI API: "<<browse_url(host,server.port())<<"v1\n"
+             <<"Model name in the API: "<<name<<'\n';
     if(open_to_network)
         std::cerr<<"Warning: listening beyond loopback without --api-key; anyone who can reach this port can run prompts.\n";
     while(!stop_server.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -775,7 +779,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         std::cout<<"mofu --version\n"
                    "mofu doctor [--json]\n"
                    "mofu serve FIRST.gguf [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--allow-origin URL|*]\n"
-                   "     [--ctx N] [--batch N] [--threads N] [--primary ID] [--secondary ID|-1]\n"
+                   "     [--alias NAME] [--ctx N] [--batch N] [--threads N] [--primary ID] [--secondary ID|-1]\n"
                    "     [--draft PATH] [--placement frozen|async|epoch] [--host-limit MIB]\n"
                    "     [--mmproj FILE] [--image-max-tokens N] [--vision-device ID]\n"
                    "mofu FIRST.gguf (-p TEXT | --chat [-p TEXT]) [-n N] [--system TEXT] [--no-chat-template]\n"
@@ -792,6 +796,8 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "  --api-key KEY      serve: require Authorization: Bearer KEY (also allows any browser origin)\n"
                    "  --allow-origin URL serve without a key: let pages from URL (http(s)://host[:port], or *)\n"
                    "                     call the API (repeatable); default: loopback pages and the web UI only\n"
+                   "  -a, --alias NAME   serve: name of the model in the API, so that clients can keep their settings\n"
+                   "                     when you load another file (default: the file name)\n"
                    "  --mmproj FILE      serve: read images with this encoder (Qwen4 35B, Qwen3.8 Flash Next,\n"
                    "                     Gemma 4 26B and 31B, Muse Glimmer, NemoChonk)\n"
                    "  --image-max-tokens N  tokens a large image may take (default 2048, Muse on one GPU 1024;\n"
@@ -894,6 +900,10 @@ static int mofu_main(int argc,ArgChar** argv) try {
         else if(serve && k==ARG("--api-key")) {
             if(v.empty()) throw std::invalid_argument("--api-key expects a non-empty key");
             server_options.api_key=utf8_arg(v);
+        }
+        else if(serve && (k==ARG("--alias") || k==ARG("-a"))) {
+            if(v.empty()) throw std::invalid_argument("--alias expects a model name");
+            server_options.info.model_name=utf8_arg(v);
         }
         else if(serve && k==ARG("--allow-origin")) {
             if(v.empty()) throw std::invalid_argument("--allow-origin expects an origin such as http://host:port or *");

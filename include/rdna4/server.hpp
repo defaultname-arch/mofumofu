@@ -40,6 +40,7 @@ HttpResponse api_error(unsigned status, std::string_view message);
 // Static description of the served model and its placement, shown by GET /api/status.
 struct ServerModelInfo {
     std::string version, model_name, family;
+    std::string file_name; // Basename of the model file; empty if model_name is that already.
     std::size_t context = 0, max_batch = 0, vocab_size = 0;
     std::string draft_model; // Basename of the drafter, or a short label for lookup drafting.
     bool speculative_active = false;

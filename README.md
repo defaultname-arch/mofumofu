@@ -184,6 +184,8 @@ curl.exe -s http://127.0.0.1:8080/v1/chat/completions `
 
 With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your `--api-key` value as `api_key` if enabled, or any placeholder such as `api_key="local"`.
 
+The API reports the file name as the model name. Use `--alias NAME` to choose a fixed one, so clients keep working when you load another model: `mofu serve model.gguf --alias my-model`. The name in a request is not checked.
+
 <details>
 <summary>Request compatibility and browser access</summary>
 
@@ -242,6 +244,7 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 | `mofu <model.gguf> -p "TEXT" [-n 256]` | Generate text from a prompt (uses GGUF chat template unless `--no-chat-template`) |
 | `mofu <model.gguf> --chat` | Interactive multi-turn console chat (`/reset`, `/exit`) |
 | `mofu serve <model.gguf> [--port 8080] [--api-key KEY] [--allow-origin URL]` | Start the OpenAI-compatible HTTP/SSE server and web UI |
+| `-a NAME`, `--alias NAME` | `serve`: model name shown by the API (default: the file name) |
 | `--temp F --top-k N --top-p F --min-p F --repeat-penalty F --seed N` | Sampling controls (`--temp 0` uses zero-copy device greedy argmax) |
 | `--stop STR` | Stop generation on string (repeatable) |
 | `--draft FILE` | Speculative draft model (Gemma 4 31B/26B MTP, Muse-Glimmer DFlash-2, QFN DFlash-2, or opt-in NemoChonk MTP). All run with sampling |
