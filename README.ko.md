@@ -53,7 +53,7 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 
 
 4. 브라우저에서 **http://127.0.0.1:8080** 을 엽니다.
 
-일반 채팅에서 투기적 디코딩을 쓰려면 [MTP 드래프트](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf)를 내려받고 `--draft`를 붙여 실행합니다.
+일반 채팅에서 투기적 디코딩을 쓰려면 [MTP 드래프트](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf)(252MB, `Q4_0`)를 내려받고 `--draft`를 붙여 실행합니다. QAT가 아닌 저장소에 있는 같은 이름의 462MB `Q8_0` 파일은 열리지 않습니다.
 
 ```powershell
 .\mofu.exe serve $model --draft 'D:\models\mtp-gemma-4-26B-A4B-it.gguf'

@@ -53,7 +53,7 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # your model 
 
 4. Open **http://127.0.0.1:8080**.
 
-To enable speculative decoding in chat, download the matching [MTP draft](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf) and pass `--draft`:
+To enable speculative decoding in chat, download the matching [MTP draft](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf) (252 MB, `Q4_0`; the 462 MB `Q8_0` file with the same name from the non-QAT repository does not load) and pass `--draft`:
 
 ```powershell
 .\mofu.exe serve $model --draft 'D:\models\mtp-gemma-4-26B-A4B-it.gguf'
