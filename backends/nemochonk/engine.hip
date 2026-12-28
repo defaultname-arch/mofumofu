@@ -3448,7 +3448,7 @@ private:
             if (want_logits && verify_logits_.size() < V) verify_logits_.resize(V);
             int32_t pred = decode_one(token, want_logits ? std::span<float>(verify_logits_.data(), V) : std::span<float>{},
                                       !want_logits);
-            if (sampler) pred = sampler->sample(std::span<const float>(verify_logits_.data(), V), sample_window_);
+            if (sampler) pred = rdna4::detail::RowPicker(*sampler, sample_window_).sample(std::span<const float>(verify_logits_.data(), V));
             ledger_.commit_one(token);
             verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
             rdna4::SpeculativeBlock out{};
@@ -3474,15 +3474,16 @@ private:
         const auto logits = want_logits ? std::span<float>(verify_logits_.data(), 2 * V) : std::span<float>{};
         // Replaces the argmax of row 0 with exact rejection sampling of the greedy draft: preds[0] == draft1
         // exactly when the draft is accepted. The bonus row is sampled only then.
+        std::optional<rdna4::detail::RowPicker> picker;
+        if (sampler) picker.emplace(*sampler, sample_window_);
         const auto choose_first = [&] {
             if (sampler)
-                (void)sampler->accept_or_resample(sampler->distribution(logits.first(V), sample_window_), draft1,
-                                                  nullptr, preds[0]);
+                (void)sampler->accept_or_resample(picker->distribution(logits.first(V)), draft1, nullptr, preds[0]);
         };
         const auto choose_bonus = [&] {
             if (!sampler) return;
-            sample_window_.push_back(draft1);
-            preds[1] = sampler->sample_from(sampler->distribution(logits.subspan(V), sample_window_));
+            picker->accept(draft1);
+            preds[1] = picker->done() ? draft1 : sampler->sample_from(picker->distribution(logits.subspan(V))); // Nobody reads past the end.
         };
         if (model_->exact) {
             // Use the same target kernels and route ordering as ordinary single-token decode.

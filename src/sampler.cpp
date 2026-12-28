@@ -173,8 +173,7 @@ std::int32_t Sampler::pick(std::span<const Candidate> items, double mass) {
     return items.back().id;
 }
 
-double Sampler::select(std::span<const float> logits, std::span<const std::int32_t> history, bool ranked) {
-    if (logits.empty() || logits.size() > INT32_MAX) reject_logits();
+void Sampler::penalize(std::span<const float> logits, std::span<const std::int32_t> history) {
     penalized_.clear();
     for (const auto id : recent(history)) {
         if (id < 0 || std::size_t(id) >= logits.size()) continue;
@@ -185,15 +184,21 @@ double Sampler::select(std::span<const float> logits, std::span<const std::int32
     std::sort(penalized_.begin(), penalized_.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     penalized_.erase(std::unique(penalized_.begin(), penalized_.end(),
                                  [](const auto& a, const auto& b) { return a.id == b.id; }), penalized_.end());
-    // Runs of untouched logits between the penalized IDs.
-    const auto each_run = [&](auto visit) {
-        std::size_t start = 0;
-        for (const auto& c : penalized_) {
-            visit(start, logits.subspan(start, std::size_t(c.id) - start));
-            start = std::size_t(c.id) + 1;
-        }
-        visit(start, logits.subspan(start));
-    };
+}
+
+template<class Visit> void Sampler::each_run(std::span<const float> logits, Visit visit) const {
+    std::size_t start = 0;
+    for (const auto& c : penalized_) {
+        visit(start, logits.subspan(start, std::size_t(c.id) - start));
+        start = std::size_t(c.id) + 1;
+    }
+    visit(start, logits.subspan(start));
+}
+
+double Sampler::select(std::span<const float> logits, std::span<const std::int32_t> history, bool ranked) {
+    if (logits.empty() || logits.size() > INT32_MAX) reject_logits();
+    penalize(logits, history);
+    const auto each_run = [&](auto visit) { this->each_run(logits, visit); };
 
     bool finite = true;
     float run_max = -std::numeric_limits<float>::infinity();
@@ -338,6 +343,110 @@ std::int32_t Sampler::sample_allowed(std::span<const float> logits, std::span<co
 SampleDist Sampler::distribution_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
                                           std::span<const std::int32_t> history) {
     return normalized(select_allowed(logits, allowed, history, false));
+}
+
+std::optional<double> Sampler::select_legal(std::span<const float> logits, const Legal& legal, std::span<const std::int32_t> history) {
+    if (logits.empty() || logits.size() > INT32_MAX) reject_logits();
+    const bool greedy = config_.temperature <= 0;
+    const double temp = greedy ? 1 : config_.temperature;
+    const auto k = greedy ? 1 : config_.top_k ? std::min<std::size_t>(config_.top_k, logits.size()) : logits.size();
+    const bool tail_counts = !greedy && k == logits.size() && config_.min_p == 0; // For top-p, which is a share of the whole.
+    if (tail_counts && config_.top_p == 1) return std::nullopt;
+    penalize(logits, history);
+    bool finite = true;
+    float run_max = -std::numeric_limits<float>::infinity();
+    each_run(logits, [&](std::size_t, std::span<const float> run) { scan(run, run_max, finite); });
+    if (!finite) return std::nullopt; // An illegal ID may have such a logit.
+    double max = run_max;
+    for (const auto& c : penalized_) max = std::max(max, c.weight);
+
+    // Where few IDs are legal, listing them is quick. So this gives up soon.
+    std::size_t left = tail_counts ? 4096 : k < logits.size() ? 2 * k + 64 : 1024;
+    double gap = greedy ? -1 : config_.min_p > 0 ? std::log(double(config_.min_p))
+        : likely_gap(logits, max, temp, k < logits.size() ? k : SIZE_MAX, 1 - 0.5 * (1 - double(config_.top_p)));
+    const auto worse = [](const Candidate& a, const Candidate& b) { return a.weight != b.weight ? a.weight < b.weight : a.id > b.id; };
+    constexpr double bottom = -std::numeric_limits<double>::infinity();
+    double above = std::numeric_limits<double>::infinity();
+    std::size_t seen = 0;
+    candidates_.clear();
+    for (;;) {
+        const float cut = rounded_cut(max + temp * gap);
+        scratch_.clear();
+        each_run(logits, [&](std::size_t start, std::span<const float> run) {
+            visit_at_least(run, cut, [&](std::size_t i) {
+                if (double(run[i]) < above) scratch_.push_back({static_cast<std::int32_t>(start + i), double(run[i]) / temp});
+            });
+        });
+        for (const auto& c : penalized_)
+            if (c.weight >= cut && c.weight < above) scratch_.push_back({c.id, c.weight / temp});
+        seen += scratch_.size();
+        std::make_heap(scratch_.begin(), scratch_.end(), worse);
+        while (!scratch_.empty() && candidates_.size() < k) {
+            // Too unlikely beside the best legal one, and so is everything behind it.
+            if (!greedy && !candidates_.empty() && std::exp(scratch_.front().weight - candidates_.front().weight) < config_.min_p) break;
+            if (!left--) return std::nullopt;
+            std::pop_heap(scratch_.begin(), scratch_.end(), worse);
+            if (legal(scratch_.back().id)) candidates_.push_back(scratch_.back());
+            scratch_.pop_back();
+        }
+        if (candidates_.size() == k || !scratch_.empty() || seen == logits.size()) break;
+        const double outside = double(cut) / temp;
+        if (!candidates_.empty()) {
+            const double best = candidates_.front().weight;
+            if (config_.min_p > 0) {
+                if (std::exp(outside - best) < config_.min_p) break;
+                const double enough = best - max / temp + std::log(double(config_.min_p));
+                if (rounded_cut(max + temp * enough) < cut) {
+                    above = cut;
+                    gap = enough;
+                    continue;
+                }
+            }
+            if (tail_counts) {
+                // Every ID that was not asked about may be legal or not.
+                const auto kept = candidates_;
+                const double head = weights(best);
+                const auto omitted = logits.size() - seen;
+                const double far = outside - best < invisible_gap ? 0 : double(omitted) * std::exp(outside - best);
+                if (const auto mass = truncate(head, 0, far, omitted)) return mass;
+                double tail = 0;
+                const auto add = [&](double value) {
+                    if (value >= cut) return;
+                    const double diff = value / temp - best;
+                    if (diff >= invisible_gap) tail += std::exp(diff);
+                };
+                each_run(logits, [&](std::size_t, std::span<const float> run) { for (const float value : run) add(value); });
+                for (const auto& c : penalized_) add(c.weight);
+                if (const auto mass = truncate(head, 0, tail, omitted)) return mass;
+                candidates_ = kept;
+            }
+        }
+        if (cut == float(bottom)) break;
+        above = cut;
+        gap = std::min(2 * gap, gap - 1);
+    }
+    if (candidates_.empty()) return std::nullopt;
+    const double best = candidates_.front().weight;
+    if (greedy) {
+        candidates_.assign(1, {candidates_.front().id, 1});
+        max_scaled_ = best;
+        return 1;
+    }
+    return truncate(weights(best));
+}
+
+std::optional<std::int32_t> Sampler::sample_legal(std::span<const float> logits, const Legal& legal,
+                                                  std::span<const std::int32_t> history) {
+    const auto mass = select_legal(logits, legal, history);
+    if (!mass) return std::nullopt;
+    return config_.temperature <= 0 ? candidates_.front().id : pick(candidates_, *mass);
+}
+
+std::optional<SampleDist> Sampler::distribution_legal(std::span<const float> logits, const Legal& legal,
+                                                      std::span<const std::int32_t> history) {
+    const auto mass = select_legal(logits, legal, history);
+    if (!mass) return std::nullopt;
+    return normalized(*mass);
 }
 
 std::optional<SampleDist> Sampler::compact_distribution(const CompactLogits& logits) {

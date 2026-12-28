@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -31,6 +32,16 @@ struct ConstrainedDecode {
     bool allows(std::int32_t id) const {
         auto trial = state;
         return transition(trial, id, nullptr);
+    }
+    // What `sampler` picks for a row of logits among the tokens that may come next. Listing them walks the whole vocabulary,
+    // so the likely ones are tried first. The outcome is the same.
+    std::int32_t sample(Sampler& sampler, std::span<const float> logits, std::span<const std::int32_t> history) const {
+        if (const auto id = sampler.sample_legal(logits, [this](std::int32_t i) { return allows(i); }, history)) return *id;
+        return sampler.sample_allowed(logits, allowed(), history);
+    }
+    SampleDist distribution(Sampler& sampler, std::span<const float> logits, std::span<const std::int32_t> history) const {
+        if (auto dist = sampler.distribution_legal(logits, [this](std::int32_t i) { return allows(i); }, history)) return *std::move(dist);
+        return sampler.distribution_allowed(logits, allowed(), history);
     }
     void advance(std::int32_t id, ReplyChunks* chunks = nullptr) {
         if (!transition(state, id, chunks))
@@ -67,10 +78,16 @@ public:
     }
     // Commit the pending input and all returned tokens except the last prediction.
     // The cursor and penalty history already include the pending input.
-    virtual bool supports_constrained_verify() const { return false; }
-    virtual SpeculativeBlock decode_constrained(std::int32_t, unsigned, Sampler&,
-                                               std::span<const std::int32_t>, const ConstrainedDecode&) {
-        throw std::logic_error("constrained speculative decoding is unsupported for this backend");
+    // By default a sampled round whose sampler has the rule: detail::accept_sampled() and RowPicker follow it.
+    virtual bool supports_constrained_verify() const { return supports_sampled_decode(); }
+    virtual SpeculativeBlock decode_constrained(std::int32_t token, unsigned max_predictions, Sampler& sampler,
+                                               std::span<const std::int32_t> history, const ConstrainedDecode& rule) {
+        struct Rule {
+            Sampler& sampler;
+            Rule(Sampler& s, const ConstrainedDecode& r) : sampler(s) { s.set_rule(&r); }
+            ~Rule() { sampler.set_rule(nullptr); }
+        } scope(sampler, rule);
+        return decode_sampled(token, max_predictions, sampler, history);
     }
     virtual double last_draft_ms() const { return 0.0; }
     virtual double last_verify_ms() const { return 0.0; }
@@ -88,6 +105,51 @@ inline unsigned accepted_prefix(std::span<const std::int32_t> draft,
     return accepted;
 }
 
+inline SpeculativeBlock sampled_block(std::span<const std::int32_t> draft, unsigned accepted, std::int32_t next) {
+    SpeculativeBlock block;
+    std::copy_n(draft.begin(), accepted, block.tokens.begin());
+    block.tokens[accepted] = next;
+    block.produced = accepted + 1;
+    block.drafted = static_cast<unsigned>(draft.size());
+    return block;
+}
+
+// Target distributions of consecutive rows, under the rule of the sampler if it has one. window is the penalty history and
+// gains the accepted tokens.
+class RowPicker {
+public:
+    RowPicker(Sampler& sampler, std::vector<std::int32_t>& window) : sampler_(sampler), window_(window) {
+        if (sampler.rule()) cursor_.emplace(*sampler.rule());
+    }
+    // The reply is over. Rows behind that have no distribution.
+    bool done() const { return done_; }
+    SampleDist distribution(std::span<const float> logits) {
+        return cursor_ ? cursor_->distribution(sampler_, logits, window_) : sampler_.distribution(logits, window_);
+    }
+    std::int32_t sample(std::span<const float> logits) {
+        return cursor_ ? cursor_->sample(sampler_, logits, window_) : sampler_.sample(logits, window_);
+    }
+    void accept(std::int32_t id) {
+        if (cursor_) {
+            const bool end = cursor_->end(id);
+            cursor_->advance(id);
+            done_ = end || cursor_->state.sealed();
+        }
+        window_.push_back(id);
+    }
+private:
+    Sampler& sampler_;
+    std::vector<std::int32_t>& window_;
+    std::optional<ConstrainedDecode> cursor_;
+    bool done_ = false;
+};
+
+template <class RowFn>
+    requires std::is_invocable_r_v<std::span<const float>, RowFn&, unsigned>
+SpeculativeBlock verify_constrained(Sampler& sampler, std::vector<std::int32_t>& window,
+                                    std::span<const std::int32_t> draft, RowFn&& row,
+                                    const SampleDist* draft_dists, ConstrainedDecode cursor);
+
 // Runs rejection sampling over the target rows of [pending token, draft...] and returns the accepted prefix
 // length; next is the replacement or bonus token. window is the penalty history up to the pending token and
 // gains the accepted tokens. draft_dists has one entry per draft, or is null when the draft was not sampled.
@@ -97,6 +159,11 @@ template <class RowFn>
     requires std::is_invocable_r_v<std::span<const float>, RowFn&, unsigned>
 unsigned accept_sampled(Sampler& sampler, std::vector<std::int32_t>& window, std::span<const std::int32_t> draft,
                         RowFn&& row, const SampleDist* draft_dists, std::int32_t& next) {
+    if (sampler.rule()) {
+        const auto block = verify_constrained(sampler, window, draft, row, draft_dists, *sampler.rule());
+        next = block.tokens[block.produced - 1];
+        return block.produced - 1;
+    }
     for (unsigned i = 0;; ++i) {
         // Unlike sample(), this does not rank the vocabulary when no filter is active.
         const auto target = sampler.distribution(row(i), window);
@@ -117,15 +184,6 @@ inline unsigned accept_sampled(Sampler& sampler, std::vector<std::int32_t>& wind
                           draft_dists, next);
 }
 
-inline SpeculativeBlock sampled_block(std::span<const std::int32_t> draft, unsigned accepted, std::int32_t next) {
-    SpeculativeBlock block;
-    std::copy_n(draft.begin(), accepted, block.tokens.begin());
-    block.tokens[accepted] = next;
-    block.produced = accepted + 1;
-    block.drafted = static_cast<unsigned>(draft.size());
-    return block;
-}
-
 // The proposal law is the law actually sampled, even when it assigns mass to illegal IDs.
 // The last prediction (including an accepted terminal draft) is never committed as input.
 template <class RowFn>
@@ -135,14 +193,13 @@ SpeculativeBlock verify_constrained(Sampler& sampler, std::vector<std::int32_t>&
                                     const SampleDist* draft_dists, ConstrainedDecode cursor) {
     if (draft.size() >= SpeculativeBlock{}.tokens.size()) throw std::invalid_argument("too many draft tokens");
     for (unsigned i = 0;; ++i) {
-        const auto allowed = cursor.allowed();
         const auto logits = row(i);
         std::int32_t next;
         if (sampler.config().temperature <= 0) {
-            next = sampler.sample_allowed(logits, allowed, window);
+            next = cursor.sample(sampler, logits, window);
             if (i == draft.size() || next != draft[i]) return sampled_block(draft, i, next);
         } else {
-            const auto target = sampler.distribution_allowed(logits, allowed, window);
+            const auto target = cursor.distribution(sampler, logits, window);
             if (i == draft.size()) return sampled_block(draft, i, sampler.sample_from(target));
             if (!sampler.accept_or_resample(target, draft[i], draft_dists ? draft_dists + i : nullptr, next))
                 return sampled_block(draft, i, next);

@@ -190,6 +190,8 @@ public:
         const auto recent = sampler.recent(history);
         std::vector<Id> window(recent.begin(), recent.end());
         return round(token, most, [&](std::span<const Id> drafts, std::span<const Id>, Id& next) {
+            if (sampler.rule())
+                return rdna4::detail::accept_sampled(sampler, window, drafts, [&](unsigned i) { return engine_.logits(int(i)); }, nullptr, next);
             const auto& c = sampler.config();
             for (unsigned i = 0;; ++i) {
                 std::optional<rdna4::SampleDist> target;

@@ -289,9 +289,7 @@ static GenerationResult generate_reply(Session& session, const Tokenizer& tokeni
     if (cancelled()) return result;
     const auto sample = [&] {
         if constexpr (Structured) {
-            if (greedy)
-                if (const auto best = Sampler::finite_argmax(logits); best && constrained->allows(*best)) return *best;
-            return sampler.sample_allowed(logits, constrained->allowed(), history);
+            return constrained->sample(sampler, logits, history);
         }
         else return sampler.sample(logits, history);
     };

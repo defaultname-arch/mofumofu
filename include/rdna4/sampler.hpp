@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -7,6 +8,7 @@
 #include <vector>
 
 namespace rdna4 {
+struct ConstrainedDecode;
 struct SamplerConfig {
     float temperature = 0.0f;
     unsigned top_k = 40;
@@ -59,6 +61,16 @@ public:
     // allowed is a nonempty, sorted list of unique vocabulary IDs.
     std::int32_t sample_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
                                 std::span<const std::int32_t> history = {});
+    // The same for a rule that is quick to ask about one ID and slow to list them all: asks about the most likely ones. Nothing
+    // if that does not settle it, with the RNG untouched. Then the list is needed.
+    using Legal = std::function<bool(std::int32_t)>;
+    std::optional<std::int32_t> sample_legal(std::span<const float> logits, const Legal& legal,
+                                             std::span<const std::int32_t> history = {});
+    std::optional<SampleDist> distribution_legal(std::span<const float> logits, const Legal& legal,
+                                                 std::span<const std::int32_t> history = {});
+    // What the reply has to follow, for code that samples target rows through detail::RowPicker. Not owned.
+    const ConstrainedDecode* rule() const noexcept { return rule_; }
+    void set_rule(const ConstrainedDecode* rule) noexcept { rule_ = rule; }
     // For unpenalized greedy requests, a legal vocabulary-wide winner settles the masked result.
     static std::optional<std::int32_t> finite_argmax(std::span<const float> logits);
     // An unresolved cutoff leaves the RNG untouched so the same logits can be sampled in full.
@@ -80,7 +92,11 @@ private:
     double select(std::span<const float> logits, std::span<const std::int32_t> history, bool ranked);
     double select_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
                           std::span<const std::int32_t> history, bool ranked);
+    std::optional<double> select_legal(std::span<const float> logits, const Legal& legal, std::span<const std::int32_t> history);
     std::optional<double> select_compact(const CompactLogits& logits);
+    // Fills penalized_ and visits the runs of untouched logits between those IDs.
+    void penalize(std::span<const float> logits, std::span<const std::int32_t> history);
+    template<class Visit> void each_run(std::span<const float> logits, Visit visit) const;
     SampleDist normalized(double mass) const;
     void order(std::size_t k);
     double weights(double max_scaled);
@@ -94,5 +110,6 @@ private:
     std::vector<Candidate> penalized_; // Adjusted logits of the repeated tokens, by ID.
     std::vector<Candidate> scratch_;
     double max_scaled_ = 0;
+    const ConstrainedDecode* rule_ = nullptr;
 };
 } // namespace rdna4

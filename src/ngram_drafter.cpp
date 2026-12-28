@@ -105,6 +105,10 @@ private:
             target_.decode(token, logits_);
             return static_cast<std::int32_t>(std::ranges::max_element(logits_) - logits_.begin());
         }
+        if (const auto* rule = sampler->rule()) {
+            target_.decode(token, logits_);
+            return rule->sample(*sampler, logits_, history);
+        }
         const auto& config = sampler->config();
         if (config.can_sample_compact() && target_.has_compact_decode()) {
             CompactLogits packed;

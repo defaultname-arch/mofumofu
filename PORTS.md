@@ -1,4 +1,4 @@
-# Native Integration Record · 0.3.5
+# Native Integration Record · 0.3.6
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
@@ -206,6 +206,25 @@ depend on the link: 273 / 244 / 197 / 148 tokens/s with drafts, 189 / 174 / 152 
 every expert in VRAM. If Windows does not give the pinned RAM, those experts run on the CPU as before.
 `MOFU_G4MOE_CACHE=0` turns the cache off for Gemma, `MOFU_G4MOE_STATS=1` and `MOFU_INKLING_STATS=1` print hit rates.
 Code: `rdna4/runtime/expert_cache.hpp` and `expert_residency.hpp`. Tests: `gemma4moe_cpu`, `planner`, `inkling2_plan_chat`.
+
+### JSON replies
+
+A reply with `response_format` may only use tokens that the grammar allows. Listing them walks the whole vocabulary: 14-27 ms a
+token for Gemma 4. One token is checked in 0.3 us, so `Sampler::sample_legal()` asks about the likeliest tokens until top-k, top-p
+and min-p are settled, and picks what the full list would give, to the bit (`json_grammar` test). The list remains for the places
+where few tokens are legal. Drafts work too: `Sampler::rule()` carries the grammar into the sampled round of every backend, through
+`detail::accept_sampled()` or `detail::RowPicker`.
+
+RX 9070 XT, 12 subtitles into Korean as JSON, temperature 1, tokens/s:
+
+| Model | Plain text | `json_schema` in 0.3.5 | in 0.3.6 |
+|---|---:|---:|---:|
+| Gemma 4 26B | 203 | 57 | 199 |
+| Gemma 4 26B, MTP | 304 | 54 | 303 |
+| Qwen4-35B-A3B, MTP | 200 | 50 | 200 |
+| Muse FITQ `t4`, DFlash-2 | 66 | 27 | 66 |
+| Inkling-2-Mini | 109 | 32 | 106 |
+| NemoChonk, MTP | 74 | 21 | 72 |
 
 ### VRAM of other programs (Windows)
 

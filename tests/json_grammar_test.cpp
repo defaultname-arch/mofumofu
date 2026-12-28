@@ -356,6 +356,88 @@ void sampler_and_draft(const Tokenizer& tokenizer) {
     CHECK(!greedy_cursor.state.can_finish());
 }
 
+// Asking about likely tokens gives what the list of all legal ones gives, to the bit, or nothing.
+void legal_tokens() {
+    std::mt19937 random(5);
+    std::normal_distribution<float> normal;
+    unsigned settled = 0, quick = 0, cases = 0;
+    for (const std::size_t vocab : {7u, 90u, 3000u})
+        for (const float temperature : {0.f, .3f, 1.f, 1.7f})
+            for (const unsigned top_k : {0u, 1u, 40u})
+                for (const float top_p : {.5f, .95f, 1.f})
+                    for (const float min_p : {0.f, .05f, 1.f})
+                        for (const float penalty : {1.f, 1.3f})
+                            for (const double share : {1., .97, .3, .01}) {
+                                std::vector<float> logits(vocab);
+                                const float width = 1.f + float(random() % 5);
+                                for (auto& v : logits) v = width * normal(random);
+                                if (random() % 3 == 0) for (auto& v : logits) v = std::round(v); // Ties.
+                                std::vector<char> legal(vocab);
+                                for (auto& l : legal) l = std::uniform_real_distribution<>()(random) < share;
+                                legal[random() % vocab] = 1;
+                                if (random() % 2) logits[random() % vocab] = 60; // One token far above the others, legal or not.
+                                std::vector<Id> allowed, history{Id(random() % vocab), Id(random() % vocab), Id(random() % vocab)};
+                                for (std::size_t i = 0; i < vocab; ++i) if (legal[i]) allowed.push_back(Id(i));
+                                const SamplerConfig config{.temperature = temperature, .top_k = top_k, .top_p = top_p, .min_p = min_p,
+                                                           .repeat_penalty = penalty, .seed = random()};
+                                Sampler a(config), b(config);
+                                unsigned asked = 0;
+                                const auto ask = [&](Id id) { ++asked; return bool(legal[std::size_t(id)]); };
+                                ++cases;
+                                const auto want = a.distribution_allowed(logits, allowed, history);
+                                if (const auto got = b.distribution_legal(logits, ask, history)) {
+                                    ++settled;
+                                    quick += asked < 200;
+                                    CHECK(got->max_scaled == want.max_scaled);
+                                    const bool whole = temperature > 0 && top_p == 1 && min_p == 0 && allowed.size() <= top_k;
+                                    if (whole) // Without a filter the list stays in ID order, with a tail that rounds away here.
+                                        for (const auto& c : want.items) CHECK(std::abs(got->prob(c.id) - c.weight) < 1e-12);
+                                    else CHECK(got->items.size() == want.items.size());
+                                    for (std::size_t i = 0; i < want.items.size() && !whole; ++i)
+                                        CHECK(got->items[i].id == want.items[i].id && got->items[i].weight == want.items[i].weight);
+                                }
+                                // The fallback must find the RNG where it was.
+                                const auto picked = b.sample_legal(logits, ask, history);
+                                CHECK(a.sample_allowed(logits, allowed, history) == (picked ? *picked : b.sample_allowed(logits, allowed, history)));
+                                CHECK(a.sample_allowed(logits, allowed) == b.sample_allowed(logits, allowed));
+                            }
+    CHECK(settled * 10 > cases * 6 && quick * 10 > settled * 5);
+    const std::array<float, 3> broken{1, std::numeric_limits<float>::infinity(), 0};
+    CHECK(!Sampler().sample_legal(broken, [](Id id) { return id != 1; }));
+}
+
+// A backend that only knows sampled rounds follows the grammar through its sampler.
+struct SampledVerifier final : SpeculativeSession {
+    std::vector<Id> committed;
+    std::size_t vocab;
+    explicit SampledVerifier(std::size_t vocab) : vocab(vocab) {}
+    void reset() override { committed.clear(); }
+    void row(std::span<float> logits, Id id) const {
+        std::ranges::fill(logits, -10.0f);
+        logits[why] = 30; // Never legal.
+        logits[id] = 10;
+    }
+    void prefill(std::span<const Id> ids, std::span<float> logits) override {
+        committed.assign(ids.begin(), ids.end());
+        row(logits, object_key);
+    }
+    void decode(Id, std::span<float>) override { throw std::logic_error("expected a draft"); }
+    SpeculativeBlock decode_greedy(Id, unsigned) override { throw std::logic_error("expected a grammar"); }
+    bool supports_sampled_decode() const override { return true; }
+    SpeculativeBlock decode_sampled(Id pending, unsigned, Sampler& sampler, std::span<const Id> history) override {
+        CHECK(sampler.rule());
+        const std::array<Id, 2> draft{zero, close};
+        std::vector<Id> window(history.begin(), history.end());
+        std::vector<float> logits(2 * vocab);
+        for (unsigned i = 0; i < 2; ++i) row(std::span(logits).subspan(i * vocab, vocab), draft[i]);
+        Id next = -1;
+        const auto accepted = detail::accept_sampled(sampler, window, draft, logits, vocab, nullptr, next);
+        committed.push_back(pending);
+        committed.insert(committed.end(), draft.begin(), draft.begin() + accepted);
+        return detail::sampled_block(draft, accepted, next);
+    }
+};
+
 struct MockVerifier final : SpeculativeSession {
     std::vector<Id> committed;
     std::size_t vocab;
@@ -399,6 +481,13 @@ void verify_generation(const Tokenizer& tokenizer) {
     CHECK(result.text == R"({"a":0})" && result.finish_reason == "stop");
     CHECK(result.tokens == std::vector<Id>{object_key, zero, close} && result.decode_count == 2);
     CHECK(session.passes == 1 && session.committed == std::vector<Id>{bos, object_key, zero});
+    for (const float temperature : {0.f, 1.f}) {
+        SampledVerifier sampled(tokenizer.vocab_size());
+        request.sampler.temperature = temperature;
+        const auto reply = generate(sampled, tokenizer, request, {}, nullptr, &sampled);
+        CHECK(reply.text == R"({"a":0})" && reply.finish_reason == "stop" && reply.accepted_draft_tokens == 1);
+        CHECK(sampled.committed == std::vector<Id>{bos, object_key, zero});
+    }
 }
 } // namespace
 
@@ -411,6 +500,7 @@ int main() try {
     const auto tokenizer = fixture.tokenizer();
     framing(tokenizer);
     sampler_and_draft(tokenizer);
+    legal_tokens();
     verify_generation(tokenizer);
 } catch (const std::exception& e) {
     std::cerr << "json grammar: " << e.what() << '\n';

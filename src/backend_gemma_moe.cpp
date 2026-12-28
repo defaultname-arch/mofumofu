@@ -141,7 +141,14 @@ public:
         const auto t_d0 = Clock::now();
         const auto recent = sampler.recent(history);
         window_.assign(recent.begin(), recent.end());
+        const bool greedy = sampler.config().temperature <= 0;
         for (unsigned i = 0; i < drafted; ++i) {
+            if (greedy) {
+                tokens[i + 1] = engine_->draft_step(tokens[i], int(pos_ + i), int(i));
+                if (tokens[i + 1] < 0 || tokens[i + 1] >= engine_->vocab())
+                    throw std::runtime_error("Gemma 26B A4B MTP returned out-of-range token");
+                continue;
+            }
             // Sampling the draft from its own filtered distribution maximizes the overlap with the target's.
             std::span<const float> logits;
             engine_->draft_step(tokens[i], int(pos_ + i), int(i), &logits);
@@ -150,7 +157,7 @@ public:
             window_.push_back(tokens[i + 1]);
         }
         draft_ms_ = drafted ? ms_since(t_d0) : 0.0;
-        return verify_sampled_block(std::span(tokens).first(drafted + 1), sampler, history, dists.data());
+        return verify_sampled_block(std::span(tokens).first(drafted + 1), sampler, history, greedy ? nullptr : dists.data());
     }
     double last_draft_ms() const override { return draft_ms_; }
     double last_verify_ms() const override { return verify_ms_; }

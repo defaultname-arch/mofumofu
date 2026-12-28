@@ -6,7 +6,7 @@
 
 **A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.3.5](https://img.shields.io/badge/release-v0.3.5-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.5)
+[![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 source build](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.3.5](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.5)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.3.6](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -42,7 +42,7 @@
 
 ## Quick Start
 
-1. Download **`mofu-0.3.5-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.5 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.5) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.3.6-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.6 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -194,7 +194,7 @@ The API reports the file name as the model name. Use `--alias NAME` to choose a 
 
 **JSON output.** On `/v1/chat/completions`, set `response_format` to `{"type":"json_object"}` or `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`. The web UI Settings panel offers **Text** and **JSON object**. JSON Schema v1 supports scalar types and nullable type arrays, object properties and required keys, `additionalProperties`, homogeneous arrays with `items`, `minItems` and `maxItems`, `enum`, `const`, local `$ref` and `$defs`, `anyOf`, and `oneOf` with disjoint types or required discriminator values. Schema validation applies for every accepted `strict` setting. Invalid or unsupported schemas return HTTP 400 with `error.param` and a JSON Pointer in the message.
 
-JSON output requires an empty `stop` and disabled tools. Describe the desired output and field meanings in the messages. The current backends use exact target-only sampling for these requests. Reasoning is streamed separately and `finish_reason: "stop"` guarantees a complete JSON value. A `"length"` result may be partial. Limits include 256 KiB per schema, 64 nested levels, 4,096 members or items per container, 16 KiB per key, 1,024 bytes per number and 1 MiB for JSON content.
+JSON output requires an empty `stop` and disabled tools. Describe the desired output and field meanings in the messages. Drafts stay on for these requests, and the reply is about as fast as plain text. Reasoning is streamed separately and `finish_reason: "stop"` guarantees a complete JSON value. A `"length"` result may be partial. Limits include 256 KiB per schema, 64 nested levels, 4,096 members or items per container, 16 KiB per key, 1,024 bytes per number and 1 MiB for JSON content.
 
 **Browser access.** Without `--api-key`, browser requests are accepted only from the built-in web UI and loopback origins (`localhost`, `127.x`, `[::1]`), returning `403` for other sites or non-loopback `Host` names. Pass `--allow-origin http://mypc.lan:8080` (`*` allows all) to permit another page. With `--api-key`, any origin sending the key is allowed. Non-browser clients (`curl`, SDKs) omit `Origin`, so only the `Host` check applies.
 
@@ -223,7 +223,7 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.5-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.6-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -322,7 +322,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.5` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.6` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ### Linux Build (ROCm / RDNA 4)
