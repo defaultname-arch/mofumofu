@@ -28,6 +28,12 @@ void launch_qkv(hipStream_t s, Q4Projection q, Q4Projection k, Q4Projection v, c
 void launch_moe_prep(hipStream_t s, float* x, const float* proj, const float* post_attn, const float* ffn_norm,
                      const float* pre2_w, const float* router_scale, block_q8_1* q8f, block_q8_1* q8p, float* rin,
                      float* pre2, int M, int E, float eps);
+// FP8 prefill variant: writes per-row FP8 E4M3 activations (scale = amax/240) into fp8f/fp8p (and optionally q8f if
+// shared FFN uses exact INT8 while routed experts use FP8).
+void launch_moe_prep_fp8(hipStream_t s, float* x, const float* proj, const float* post_attn, const float* ffn_norm,
+                         const float* pre2_w, const float* router_scale, uint8_t* fp8f, float* fp8f_sc,
+                         block_q8_1* q8f, uint8_t* fp8p, float* fp8p_sc, block_q8_1* q8p, float* rin, float* pre2,
+                         int M, int E, float eps);
 
 // Router logits = rin . Wr^T (F32, [n_expert, E]) followed by softmax / top-k / renormalisation:
 // ids[m][k] = expert, wts[m][k] = p_k / sum(p_top) * down_scale[e]. M <= 4 runs one fused launch (the last block
@@ -51,10 +57,11 @@ void launch_grouped_experts(hipStream_t s, const void* gate_up, const void* down
                             const float* wts, const DecodeGroups* groups, const block_q8_1* x_q8, block_q8_1* act,
                             float* out, int M, int E, std::size_t gate_up_slot_blocks, std::size_t down_slot_blocks);
 
-// Prefill experts (any M). route builds, per resident expert, the ordered list of (token, k) slots and 64-row
-// tiles: perm[], tiles[i] = {expert, first row in perm, rows}, n_tiles[0] = tile count.
+// Prefill experts (any M). route builds, per resident expert, the ordered list of (token, k) slots and tile_rows-row
+// tiles: perm[], tiles[i] = {expert, first row in perm, rows}, n_tiles[0] = tile count, n_tiles[1] = active rows.
 void launch_route_build(hipStream_t s, const int* ids, const int* table, int M, int n_expert, int top_k,
-                        int* perm, int* tiles, int* n_tiles, int max_tiles, unsigned* use = nullptr);
+                        int* perm, int* tiles, int* n_tiles, int max_tiles, unsigned* use = nullptr,
+                        int* inv_perm = nullptr, int tile_rows = 64);
 // With `use`, route build adds the rows of each expert to it and leaves them behind n_tiles, from kTileCounts on.
 inline constexpr int kTileCounts = 8;
 struct ExpertFetch {
@@ -73,6 +80,16 @@ void launch_moe_gemm(hipStream_t s, const void* W, const int* table, const int* 
 void launch_moe_geglu(hipStream_t s, const float* H, const int* ids, const int* table, block_q8_1* act,
                       int slots, int EF, const std::uint64_t* where = nullptr);
 
+// FP8 prefill MoE path (128x128x64 double-buffered WMMA, perm-contiguous FP16 intermediates -> zero scatter/gather):
+void launch_moe_gemm_fp8(hipStream_t s, const void* W, const int* table, const int* tiles, const int* n_tiles,
+                         int max_tiles, const int* perm, const uint8_t* X_fp8, const float* X_sc, int x_div,
+                         bool x_contig, void* Y_f16, const float* row_scale, const float* expert_ps,
+                         int N, int K, std::size_t slot_blocks, const std::uint64_t* where = nullptr,
+                         std::size_t part = 0);
+void launch_moe_geglu_fp8(hipStream_t s, const void* H_f16, const int* perm, const int* n_tiles, const int* ids,
+                          const int* table, uint8_t* act_fp8, float* act_sc, int max_slots, int EF,
+                          const std::uint64_t* where = nullptr);
+
 // Per token: mlp_n = rms(mlp) * post1; moe = sum_k rows (+ extra); moe_n = rms(moe) * post2;
 //   x = (x + rms(mlp_n + moe_n) * post) * out_scale[0]; y = rms(x) * next_w -> q8_out and/or f32_out.
 // rows_per_token = 1 (decode sum) or top_k (prefill per-slot rows, CPU slots masked by ids/table).
@@ -80,6 +97,18 @@ void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_
                     const int* ids, const int* table, const float* extra, const float* post1, const float* post2,
                     const float* post, const float* out_scale, const float* next_w, block_q8_1* q8_out,
                     float* f32_out, int M, int E, float eps);
+// FP8 prefill combine: reads perm-contiguous FP16 moe_f16 via inv_perm (or FP32 moe_rows if moe_f16==nullptr)
+// and writes next_fp8/next_fp8_sc (and/or q8_out/f32_out).
+void launch_combine_fp8(hipStream_t s, float* x, const float* mlp, const float* moe_rows, const void* moe_f16,
+                        const int* inv_perm, int rows_per_token, const int* ids, const int* table, const float* extra,
+                        const float* post1, const float* post2, const float* post, const float* out_scale,
+                        const float* next_w, uint8_t* next_fp8, float* next_fp8_sc, block_q8_1* q8_out, float* f32_out,
+                        int M, int E, float eps);
+
+// Load-time GPU prescale calculators (240 / amax, clamped to [1e-3, 4096]) for FP8 prefill:
+void launch_dense_prescale(hipStream_t s, g4::GGMLType type, const void* W, float* out_ps, int rows, int cols);
+void launch_expert_prescale(hipStream_t s, const void* W, const int* table, float* out_ps,
+                            int n_expert, int rows, int cols, std::size_t slot_blocks);
 
 // Everything of a layer behind its attention for M <= 4 tokens, when all its experts are in VRAM or in a cache: launch_moe_prep, the router, the
 // shared FFN, the experts and launch_combine in one. Same results to the bit.

@@ -157,6 +157,9 @@ struct DevBuf {
 struct Layer {
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
     void *gate = nullptr, *up = nullptr, *down = nullptr;
+    float *wq_ps = nullptr, *wk_ps = nullptr, *wv_ps = nullptr, *wo_ps = nullptr;
+    float *gate_ps = nullptr, *up_ps = nullptr, *down_ps = nullptr;
+    float *exp_gu_ps = nullptr, *exp_dn_ps = nullptr;
     GGMLType wq_type = GGMLType::Q4_0, wk_type = GGMLType::Q4_0, wv_type = GGMLType::Q4_0, wo_type = GGMLType::Q4_0;
     GGMLType gate_type = GGMLType::Q4_0, up_type = GGMLType::Q4_0, down_type = GGMLType::Q4_0;
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr;
@@ -255,10 +258,20 @@ private:
         upload(p, t.offset, t.bytes);
         return p;
     }
+    void* upload_quant_ps(const TensorRef& t, float*& ps_out, int rows, int cols) {
+        void* p = upload_quant(t);
+        if (fp8x_ > 0) {
+            ps_out = alloc<float>(std::size_t(rows) * sizeof(float));
+            gpu::launch_dense_prescale(stream_, static_cast<GGMLType>(t.type), p, ps_out, rows, cols);
+        }
+        return p;
+    }
     void load_draft(const std::string& path);
     void release();
     void linear(hipStream_t st, GGMLType type, const void* W, const block_q8_1* X, float* Y, int M, int N, int K);
-    void shared_ffn(hipStream_t st, const Layer& layer, int M);
+    void linear_fp8(hipStream_t st, GGMLType type, const void* W, const float* W_ps, const uint8_t* X_fp8,
+                    const float* X_sc, float* Y, int M, int N, int K);
+    void shared_ffn(hipStream_t st, const Layer& layer, int M, bool gu_fp8 = false, bool dn_fp8 = false);
     bool run_chunk(const std::int32_t* tokens, int M, int pos, bool want_out, bool verify = false,
                    std::span<const rdna4::ImageInput> images = {});
     // Layers [l0, l1) of one step. capture: inside a HIP graph capture (enables the shared-FFN overlap stream).
@@ -384,6 +397,7 @@ private:
     bool verify_graph_ = false;
     bool profile_ = false;
     bool split_last_ = false;
+    int fp8x_ = 2; // MOFU_G4MOE_FP8X: 0=off(INT8), 1=all FP8, 2=Q4_0+MoE FP8 (Q8_0 INT8), 3=dense-only, 4=MoE-only
     int kv_max_pos_ = -1;
     int batch_max_pos_ = -1;
     bool want_logits_ = false;
@@ -453,6 +467,10 @@ void EngineImpl::load() {
         split_last_ = std::strcmp(split, "1") == 0;
     const char* profile = std::getenv("MOFU_G4MOE_PROFILE");
     profile_ = profile && std::strcmp(profile, "1") == 0;
+    if (const char* fp8 = std::getenv("MOFU_G4MOE_FP8X"); fp8 && *fp8) {
+        const int v = std::atoi(fp8);
+        if (v >= 0 && v <= 4) fp8x_ = v;
+    }
     std::string err;
     if (!model_.open(opt_.model_path, err)) throw std::invalid_argument("Gemma 26B A4B: " + err);
     const auto& c = cfg();
@@ -551,21 +569,22 @@ void EngineImpl::load() {
         const auto& t = model_.layers[std::size_t(il)];
         const auto& lc = c.layers[std::size_t(il)];
         auto& L = layers_[std::size_t(il)];
-        L.wq = upload_quant(t.wq);
+        const int q_rows = c.q_dim(il), kv_rows = c.kv_dim(il);
+        L.wq = upload_quant_ps(t.wq, L.wq_ps, q_rows, c.n_embd);
         L.wq_type = static_cast<GGMLType>(t.wq.type);
-        L.wk = upload_quant(t.wk);
+        L.wk = upload_quant_ps(t.wk, L.wk_ps, kv_rows, c.n_embd);
         L.wk_type = static_cast<GGMLType>(t.wk.type);
         if (t.wv) {
-            L.wv = upload_quant(t.wv);
+            L.wv = upload_quant_ps(t.wv, L.wv_ps, kv_rows, c.n_embd);
             L.wv_type = static_cast<GGMLType>(t.wv.type);
         }
-        L.wo = upload_quant(t.wo);
+        L.wo = upload_quant_ps(t.wo, L.wo_ps, c.n_embd, q_rows);
         L.wo_type = static_cast<GGMLType>(t.wo.type);
-        L.gate = upload_quant(t.ffn_gate);
+        L.gate = upload_quant_ps(t.ffn_gate, L.gate_ps, c.ff, c.n_embd);
         L.gate_type = static_cast<GGMLType>(t.ffn_gate.type);
-        L.up = upload_quant(t.ffn_up);
+        L.up = upload_quant_ps(t.ffn_up, L.up_ps, c.ff, c.n_embd);
         L.up_type = static_cast<GGMLType>(t.ffn_up.type);
-        L.down = upload_quant(t.ffn_down);
+        L.down = upload_quant_ps(t.ffn_down, L.down_ps, c.n_embd, c.ff);
         L.down_type = static_cast<GGMLType>(t.ffn_down.type);
         L.attn_norm = upload_f32(t.attn_norm);
         L.q_norm = upload_f32(t.q_norm);
@@ -725,6 +744,19 @@ void EngineImpl::load() {
             upload_borrowed(borrowed.size());
         }
     }
+    if (fp8x_ > 0 && !cached_) {
+        for (int il = 0; il < c.n_layer; ++il) {
+            auto& L = layers_[std::size_t(il)];
+            if (L.slots <= 0) continue;
+            L.exp_gu_ps = alloc<float>(std::size_t(c.n_expert) * sizeof(float));
+            L.exp_dn_ps = alloc<float>(std::size_t(c.n_expert) * sizeof(float));
+            gpu::launch_expert_prescale(stream_, L.exp_gate_up, L.table, L.exp_gu_ps, c.n_expert,
+                                        2 * c.expert_ff, c.n_embd, L.gate_up_stride);
+            gpu::launch_expert_prescale(stream_, L.exp_down, L.table, L.exp_dn_ps, c.n_expert,
+                                        c.n_embd, c.expert_ff, L.down_stride);
+        }
+        HIP_OK(hipStreamSynchronize(stream_));
+    }
     report_.host_expert_bytes = cached_ ? Bytes(cache_.residency.records()) * c.expert_bytes() : cpu_.bytes();
     report_.cpu_isa = hybrid_ ? cpu::isa_name(cpu_.isa()) : "unused";
     if (hybrid_) {
@@ -773,8 +805,9 @@ void EngineImpl::load_cached_experts() {
         if (places.record(e) < 0) places.store(e, record++);
     }
     cache_.start(std::move(slots), copies_);
-    const auto part = [&](int layer, const TensorRef& t, std::size_t bytes, std::size_t at) {
+    const auto part = [&](int layer, const TensorRef& t, std::size_t bytes, std::size_t at, float* ps_host) {
         const auto each = std::max<std::size_t>(1, (32u << 20) / bytes);
+        const std::size_t n_q4 = bytes / kQ4_0Bytes;
         for (std::size_t first = 0; first < std::size_t(X); first += each) {
             const auto n = std::min(each, std::size_t(X) - first);
             const int side = int(first / each & 1);
@@ -789,15 +822,31 @@ void EngineImpl::load_cached_experts() {
             for (std::size_t i = 0; i < n; ++i) {
                 const int e = layer * X + int(first + i);
                 const auto* from = static_cast<const std::uint8_t*>(staging_[side]) + i * bytes;
+                if (ps_host) {
+                    const auto* blks = reinterpret_cast<const g4::block_q4_0*>(from);
+                    float amax = 0.0f;
+                    for (std::size_t b = 0; b < n_q4; ++b)
+                        amax = std::max(amax, std::fabs(g4::fp16_to_fp32(blks[b].d)) * 8.0f);
+                    ps_host[first + i] = (amax > 1e-12f) ? std::min(4096.0f, std::max(1e-3f, 240.0f / amax)) : 256.0f;
+                }
                 if (places.record(e) >= 0) std::memcpy(cache_.record(places.record(e)) + at, from, bytes);
                 if (places.slot(e) >= 0) HIP_OK(hipMemcpyAsync(cache_.slot(places.slot(e)) + at, from, bytes, hipMemcpyHostToDevice, stream_));
             }
             HIP_OK(hipEventRecord(staging_ev_[side], stream_));
         }
     };
+    std::vector<float> h_ps(fp8x_ > 0 ? std::size_t(X) : 0);
     for (int il = 0; il < c.n_layer; ++il) {
-        part(il, model_.layers[std::size_t(il)].gate_up_exps, c.gate_up_bytes(), 0);
-        part(il, model_.layers[std::size_t(il)].down_exps, c.down_bytes(), c.gate_up_bytes());
+        part(il, model_.layers[std::size_t(il)].gate_up_exps, c.gate_up_bytes(), 0, fp8x_ > 0 ? h_ps.data() : nullptr);
+        if (fp8x_ > 0) {
+            layers_[std::size_t(il)].exp_gu_ps = alloc<float>(std::size_t(X) * sizeof(float));
+            HIP_OK(hipMemcpy(layers_[std::size_t(il)].exp_gu_ps, h_ps.data(), std::size_t(X) * sizeof(float), hipMemcpyHostToDevice));
+        }
+        part(il, model_.layers[std::size_t(il)].down_exps, c.down_bytes(), c.gate_up_bytes(), fp8x_ > 0 ? h_ps.data() : nullptr);
+        if (fp8x_ > 0) {
+            layers_[std::size_t(il)].exp_dn_ps = alloc<float>(std::size_t(X) * sizeof(float));
+            HIP_OK(hipMemcpy(layers_[std::size_t(il)].exp_dn_ps, h_ps.data(), std::size_t(X) * sizeof(float), hipMemcpyHostToDevice));
+        }
     }
     const std::size_t use_bytes = std::size_t(all) * sizeof(unsigned), log_bytes = std::size_t(c.n_layer) * kMaxDecodeRoutes * sizeof(std::int32_t);
     const std::size_t plan_bytes = prompt_tables_bytes() + std::size_t(all) * sizeof(gpu::ExpertFetch);
@@ -1006,18 +1055,40 @@ void EngineImpl::linear(hipStream_t st, GGMLType type, const void* W, const bloc
     if (!ok) throw std::runtime_error(std::string(g4::ggml_type_name(type)) + " linear kernel rejected the shape");
 }
 
-void EngineImpl::shared_ffn(hipStream_t st, const Layer& L, int M) {
+void EngineImpl::linear_fp8(hipStream_t st, GGMLType type, const void* W, const float* W_ps, const uint8_t* X_fp8,
+                            const float* X_sc, float* Y, int M, int N, int K) {
+    if (!g4::launch_gemm_wmma_fp8x_fast(st, type, W, W_ps, X_fp8, X_sc, Y, M, N, K))
+        throw std::runtime_error(std::string(g4::ggml_type_name(type)) + " FP8 linear kernel rejected the shape");
+}
+
+void EngineImpl::shared_ffn(hipStream_t st, const Layer& L, int M, bool gu_fp8, bool dn_fp8) {
     const int E = cfg().n_embd, F = cfg().ff;
+    const Bytes B = std::max<Bytes>(opt_.batch, kMaxDecodeRows);
+    auto* fp8f_ptr = reinterpret_cast<uint8_t*>(q8f_);
+    auto* fp8f_sc  = reinterpret_cast<float*>(fp8f_ptr + align256(B * Bytes(E)));
+    auto* fp8m_ptr = reinterpret_cast<uint8_t*>(q8m_);
+    auto* fp8m_sc  = reinterpret_cast<float*>(fp8m_ptr + align256(B * Bytes(F)));
     if (M <= kMaxDecodeRows && L.gate_type == L.up_type &&
         (L.gate_type == GGMLType::Q4_0 || L.gate_type == GGMLType::Q4_K)) {
         if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, L.gate_type, L.gate, L.up, q8f_, q8m_, M, F, E))
             throw std::runtime_error("dense gate/up kernel rejected the shape");
+        linear(st, L.down_type, L.down, q8m_, mlp_, M, E, F);
+        return;
+    }
+    if (gu_fp8) {
+        linear_fp8(st, L.gate_type, L.gate, L.gate_ps, fp8f_ptr, fp8f_sc, g_, M, F, E);
+        linear_fp8(st, L.up_type, L.up, L.up_ps, fp8f_ptr, fp8f_sc, u_, M, F, E);
     } else {
         linear(st, L.gate_type, L.gate, q8f_, g_, M, F, E);
         linear(st, L.up_type, L.up, q8f_, u_, M, F, E);
-        g4::launch_geglu_q8_1(st, g_, u_, q8m_, M, F);
     }
-    linear(st, L.down_type, L.down, q8m_, mlp_, M, E, F);
+    if (dn_fp8) {
+        g4::launch_geglu_fp8(st, g_, u_, fp8m_ptr, fp8m_sc, M, F);
+        linear_fp8(st, L.down_type, L.down, L.down_ps, fp8m_ptr, fp8m_sc, mlp_, M, E, F);
+    } else {
+        g4::launch_geglu_q8_1(st, g_, u_, q8m_, M, F);
+        linear(st, L.down_type, L.down, q8m_, mlp_, M, E, F);
+    }
 }
 
 void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify, const int32_t* positions, int l0,
@@ -1025,6 +1096,17 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
     const auto& c = cfg();
     hipStream_t st = stream_;
     const int E = c.n_embd, EF = c.expert_ff, K = c.n_used, X = c.n_expert;
+    const Bytes B = std::max<Bytes>(opt_.batch, kMaxDecodeRows);
+    const Bytes max_a_dim = std::max<Bytes>({Bytes(c.max_q_dim()), Bytes(E), Bytes(c.ff)});
+    auto* fp8a_ptr = reinterpret_cast<uint8_t*>(q8a_);
+    auto* fp8a_sc  = reinterpret_cast<float*>(fp8a_ptr + align256(B * max_a_dim));
+    auto* fp8f_ptr = reinterpret_cast<uint8_t*>(q8f_);
+    auto* fp8f_sc  = reinterpret_cast<float*>(fp8f_ptr + align256(B * Bytes(E)));
+    auto* fp8p_ptr = reinterpret_cast<uint8_t*>(q8p_);
+    auto* fp8p_sc  = reinterpret_cast<float*>(fp8p_ptr + align256(B * Bytes(E)));
+    auto* a_fp8    = reinterpret_cast<uint8_t*>(a_);
+    auto* a_sc     = reinterpret_cast<float*>(a_fp8 + align256(B * Bytes(K) * Bytes(EF)));
+    auto* inv_perm = reinterpret_cast<int*>(a_fp8 + align256(B * Bytes(K) * Bytes(EF)) + align256(B * Bytes(K) * 4));
     // Hand-off between a replayed prefix graph and the eager tail is device memory in stream order: x_ (residual),
     // q8a_ (next attn_norm input written by the prefix's last combine) and the mapped StepArgs (positions). Only a
     // capture passes the device kv_max_pos override; eager launches take the same value as the batch_max_pos_ scalar.
@@ -1033,6 +1115,20 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
     const int32_t* kmp = capture ? &d_step_->kv_max_pos : nullptr;
     const bool decode = M <= kMaxDecodeRows;
     const bool overlap = capture && graph_overlap_;
+    const bool use_fp8_batch = (fp8x_ > 0 && M >= 32);
+    const bool use_fp8_moe   = use_fp8_batch && (fp8x_ == 1 || fp8x_ == 2 || fp8x_ == 4);
+    auto dense_fp8 = [&](GGMLType ty) -> bool {
+        if (!use_fp8_batch) return false;
+        if (fp8x_ == 1) return true;
+        if (fp8x_ == 2 || fp8x_ == 3) return ty == GGMLType::Q4_0 || ty == GGMLType::Q4_K;
+        return false;
+    };
+    auto qkv_fp8 = [&](const Layer& L) -> bool {
+        return dense_fp8(L.wq_type) && dense_fp8(L.wk_type) && (!L.wv || dense_fp8(L.wv_type));
+    };
+    auto ffn_gu_fp8 = [&](const Layer& L) -> bool {
+        return dense_fp8(L.gate_type) && dense_fp8(L.up_type);
+    };
     if (l0 == 0) {
         g4::launch_embed_lookup(st, tok_embd_type_, tok_embd_, 0, c.n_vocab, E, tok, M, std::sqrt(float(E)), x_);
         // Image embeddings enter as they are; only token embeddings are scaled.
@@ -1040,7 +1136,8 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             HIP_OK(hipMemcpyAsync(x_ + row * std::size_t(E), image.rows, image.tokens() * std::size_t(E) * sizeof(float),
                                   hipMemcpyHostToDevice, st));
         });
-        g4::launch_rms_norm_q8_1(st, x_, layers_[0].attn_norm, q8a_, nullptr, M, E, c.eps);
+        if (qkv_fp8(layers_[0])) g4::launch_rms_norm_fp8(st, x_, layers_[0].attn_norm, fp8a_ptr, fp8a_sc, M, E, c.eps);
+        else g4::launch_rms_norm_q8_1(st, x_, layers_[0].attn_norm, q8a_, nullptr, M, E, c.eps);
     }
     for (int il = l0; il < l1; ++il) {
         const auto& lc = c.layers[std::size_t(il)];
@@ -1048,7 +1145,11 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         const int Q = c.q_dim(il), KV = c.kv_dim(il), hd = lc.head_dim;
         const bool qkv_q4 = L.wq_type == GGMLType::Q4_0 && L.wk_type == GGMLType::Q4_0 &&
                             (!L.wv || L.wv_type == GGMLType::Q4_0);
-        if (decode && qkv_q4) {
+        if (qkv_fp8(L)) {
+            linear_fp8(st, L.wq_type, L.wq, L.wq_ps, fp8a_ptr, fp8a_sc, q_, M, Q, E);
+            linear_fp8(st, L.wk_type, L.wk, L.wk_ps, fp8a_ptr, fp8a_sc, k_, M, KV, E);
+            if (L.wv) linear_fp8(st, L.wv_type, L.wv, L.wv_ps, fp8a_ptr, fp8a_sc, v_, M, KV, E);
+        } else if (decode && qkv_q4) {
             gpu::launch_qkv(st, {L.wq, q_, Q}, {L.wk, k_, KV}, {L.wv, v_, L.wv ? KV : 0}, q8a_, M, E);
         } else {
             linear(st, L.wq_type, L.wq, q8a_, q_, M, Q, E);
@@ -1059,6 +1160,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         g4::launch_kv_norm_rope_store_q8_fast(st, k_, lc.k_eq_v ? k_ : v_, L.k_norm, L.rope_freqs, pos, L.k_qs, L.k_d,
                                               L.v_qs, L.v_d, M, lc.n_head_kv, hd, L.cap, lc.swa, lc.k_eq_v, c.eps,
                                               lc.rope_base);
+        const bool wo_is_fp8 = dense_fp8(L.wo_type);
         if (decode) {
             const bool wrote = g4::launch_flash_decode_q8_fast(
                 st, q_, L.k_qs, L.k_d, L.v_qs, L.v_d, L.k_norm, L.rope_freqs, pos, fd_, att_, M, c.n_head,
@@ -1071,15 +1173,18 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
                                              batch_max_pos_, lc.rope_base, lc.k_eq_v,
                                              lc.swa && !chunk_images_.empty() ? d_reach_ : nullptr,
                                              e_, e_bytes_);
-            g4::launch_quantize_q8_1(st, att_, q8a_, M, Q);
+            if (wo_is_fp8) g4::launch_fp32_to_fp8_rows(st, att_, fp8a_ptr, fp8a_sc, M, Q);
+            else g4::launch_quantize_q8_1(st, att_, q8a_, M, Q);
         }
-        linear(st, L.wo_type, L.wo, q8a_, proj_, M, E, Q);
+        if (wo_is_fp8) linear_fp8(st, L.wo_type, L.wo, L.wo_ps, fp8a_ptr, fp8a_sc, proj_, M, E, Q);
+        else linear(st, L.wo_type, L.wo, q8a_, proj_, M, E, Q);
         // FP32 pre2 rows are written only where CPU experts read them.
         const bool cpu_layer = hybrid_ && cpu_.has_cold(il);
         const bool last = il + 1 == c.n_layer;
         const bool save_hidden = verify || M == 1;
         const float* next = last ? output_norm_ : layers_[std::size_t(il) + 1].attn_norm;
-        block_q8_1* q8_out = last ? nullptr : q8a_;
+        const bool next_qkv_fp8 = !last && qkv_fp8(layers_[std::size_t(il) + 1]);
+        block_q8_1* q8_out = (last || next_qkv_fp8) ? nullptr : q8a_;
         float* f32_out = last ? (save_hidden ? d_h_nextn_ : proj_) : nullptr;
         if (decode && (cached_ || (!cpu_layer && !overlap))) {
             const gpu::MoeStep step{x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
@@ -1091,12 +1196,23 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             else gpu::launch_moe_step(st, step, moe_parts_, M, c.ff, c.eps);
             continue;
         }
-        gpu::launch_moe_prep(st, x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, q8f_, q8p_, rin_,
-                             cpu_layer ? pre2_ : nullptr, M, E, c.eps);
+        const bool gu_is_fp8 = ffn_gu_fp8(L);
+        const bool dn_is_fp8 = dense_fp8(L.down_type);
+        if (gu_is_fp8 || use_fp8_moe) {
+            gpu::launch_moe_prep_fp8(st, x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale,
+                                     gu_is_fp8 ? fp8f_ptr : nullptr, gu_is_fp8 ? fp8f_sc : nullptr,
+                                     gu_is_fp8 ? nullptr : q8f_,
+                                     use_fp8_moe ? fp8p_ptr : nullptr, use_fp8_moe ? fp8p_sc : nullptr,
+                                     use_fp8_moe ? nullptr : q8p_,
+                                     rin_, cpu_layer ? pre2_ : nullptr, M, E, c.eps);
+        } else {
+            gpu::launch_moe_prep(st, x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, q8f_, q8p_, rin_,
+                                 cpu_layer ? pre2_ : nullptr, M, E, c.eps);
+        }
         if (overlap) {
             HIP_OK(hipEventRecord(ff_ready_, st));
             HIP_OK(hipStreamWaitEvent(shared_stream_, ff_ready_, 0));
-            shared_ffn(shared_stream_, L, M);
+            shared_ffn(shared_stream_, L, M, gu_is_fp8, dn_is_fp8);
             HIP_OK(hipEventRecord(ff_done_, shared_stream_));
         }
         const int* table = cached_ ? zeros_ : L.table;
@@ -1111,26 +1227,46 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             k_signal_route_flag<<<1, 1, 0, st>>>(d_route_flag_, target_seq);
             HIP_OK(hipGetLastError());
         }
-        if (!overlap) shared_ffn(st, L, M);
+        if (!overlap) shared_ffn(st, L, M, gu_is_fp8, dn_is_fp8);
         // Routed experts resident in VRAM.
         const float* rows = moe_;
+        const void* rows_f16 = nullptr;
         int rows_per_token = 1;
         if (cached_) {
-            gpu::launch_route_build(st, ids_, table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_, prompt_use_ + il * X);
-            const auto* fetches = reinterpret_cast<const gpu::ExpertFetch*>(prompt_plan_ + prompt_tables_bytes());
-            for (const auto& round : rounds_[std::size_t(il)]) {
-                const auto* where = reinterpret_cast<const std::uint64_t*>(prompt_plan_) + round.table;
-                gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.expert_bytes());
-                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr, 2 * EF, E, 0, where, 0);
-                gpu::launch_moe_geglu(st, h_, ids_, table, a_, M * K, EF, where);
-                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, a_, 1, e_, wts_, E, EF, 0, where, c.gate_up_bytes());
+            if (use_fp8_moe) {
+                const int mt128 = std::min(max_tiles_, M * K / 128 + X);
+                gpu::launch_route_build(st, ids_, table, M, X, K, perm_, tiles_, n_tiles_, mt128, prompt_use_ + il * X,
+                                        inv_perm, 128);
+                const auto* fetches = reinterpret_cast<const gpu::ExpertFetch*>(prompt_plan_ + prompt_tables_bytes());
+                for (const auto& round : rounds_[std::size_t(il)]) {
+                    const auto* where = reinterpret_cast<const std::uint64_t*>(prompt_plan_) + round.table;
+                    gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.expert_bytes());
+                    gpu::launch_moe_gemm_fp8(st, nullptr, table, tiles_, n_tiles_, mt128, perm_, fp8p_ptr, fp8p_sc, K,
+                                             false, h_, nullptr, L.exp_gu_ps, 2 * EF, E, 0, where, 0);
+                    gpu::launch_moe_geglu_fp8(st, h_, perm_, n_tiles_, ids_, table, a_fp8, a_sc, M * K, EF, where);
+                    gpu::launch_moe_gemm_fp8(st, nullptr, table, tiles_, n_tiles_, mt128, perm_, a_fp8, a_sc, 1,
+                                             true, e_, wts_, L.exp_dn_ps, E, EF, 0, where, c.gate_up_bytes());
+                }
+                rows = nullptr;
+                rows_f16 = e_;
+            } else {
+                gpu::launch_route_build(st, ids_, table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_, prompt_use_ + il * X);
+                const auto* fetches = reinterpret_cast<const gpu::ExpertFetch*>(prompt_plan_ + prompt_tables_bytes());
+                for (const auto& round : rounds_[std::size_t(il)]) {
+                    const auto* where = reinterpret_cast<const std::uint64_t*>(prompt_plan_) + round.table;
+                    gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.expert_bytes());
+                    gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr, 2 * EF, E, 0, where, 0);
+                    gpu::launch_moe_geglu(st, h_, ids_, table, a_, M * K, EF, where);
+                    gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, a_, 1, e_, wts_, E, EF, 0, where, c.gate_up_bytes());
+                }
+                rows = e_;
             }
-            rows = e_;
             rows_per_token = K;
         } else if (L.slots == 0) {
             // CPU-only layer: no GPU expert launches. The per-route path of launch_combine masks every route
             // (table is all -1) and never reads `rows`, so moe = 0.0f + extra exactly as the zero sum of the
             // skipped kernels would give.
+            rows = nullptr;
             rows_per_token = K;
         } else if (M == 1) {
             gpu::launch_expert_gate_up(st, L.exp_gate_up, L.table, ids_, q8p_, dact_, M, E, EF, K,
@@ -1139,6 +1275,17 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         } else if (decode) {
             gpu::launch_grouped_experts(st, L.exp_gate_up, L.exp_down, L.table, ids_, wts_, groups_, q8p_, dact_,
                                        moe_, M, E, L.gate_up_stride, L.down_stride);
+        } else if (use_fp8_moe) {
+            const int mt128 = std::min(max_tiles_, M * K / 128 + X);
+            gpu::launch_route_build(st, ids_, L.table, M, X, K, perm_, tiles_, n_tiles_, mt128, nullptr, inv_perm, 128);
+            gpu::launch_moe_gemm_fp8(st, L.exp_gate_up, L.table, tiles_, n_tiles_, mt128, perm_, fp8p_ptr, fp8p_sc, K,
+                                     false, h_, nullptr, L.exp_gu_ps, 2 * EF, E, L.gate_up_stride);
+            gpu::launch_moe_geglu_fp8(st, h_, perm_, n_tiles_, ids_, L.table, a_fp8, a_sc, M * K, EF);
+            gpu::launch_moe_gemm_fp8(st, L.exp_down, L.table, tiles_, n_tiles_, mt128, perm_, a_fp8, a_sc, 1,
+                                     true, e_, wts_, L.exp_dn_ps, E, EF, L.down_stride);
+            rows = nullptr;
+            rows_f16 = e_;
+            rows_per_token = K;
         } else {
             gpu::launch_route_build(st, ids_, L.table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_);
             gpu::launch_moe_gemm(st, L.exp_gate_up, L.table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr,
@@ -1166,8 +1313,15 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             }
         }
         if (overlap) HIP_OK(hipStreamWaitEvent(st, ff_done_, 0));
-        gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, table, extra, L.post1, L.post2, L.post,
-                            L.out_scale, next, q8_out, f32_out, M, E, c.eps);
+        if (rows_f16 || next_qkv_fp8) {
+            gpu::launch_combine_fp8(st, x_, mlp_, rows, rows_f16, inv_perm, rows_per_token, ids_, table, extra,
+                                    L.post1, L.post2, L.post, L.out_scale, next,
+                                    next_qkv_fp8 ? fp8a_ptr : nullptr, next_qkv_fp8 ? fp8a_sc : nullptr,
+                                    q8_out, f32_out, M, E, c.eps);
+        } else {
+            gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, table, extra, L.post1, L.post2, L.post,
+                                L.out_scale, next, q8_out, f32_out, M, E, c.eps);
+        }
     }
     if (want_logits_ && l1 == c.n_layer) {
         const int rows = verify ? M : 1;

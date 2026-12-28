@@ -4375,8 +4375,12 @@ __global__ void k_gemm_wmma_q6_K(
     }
 }
 
+__device__ __forceinline__ uint32_t swar_q4_0_half(uint32_t qw, int shift) {
+    return ((((qw >> shift) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+}
+
 template <bool IS_Q8_0>
-__global__ void k_gemm_wmma_q32(
+__global__ __launch_bounds__(128) void k_gemm_wmma_q32(
     const void * __restrict__ W_raw,
     const block_q8_1 * __restrict__ X_q8,
     float * __restrict__ Y,
@@ -4385,8 +4389,8 @@ __global__ void k_gemm_wmma_q32(
     int32_t K) {
     __shared__ alignas(16) int8_t x_sh[64][72];
     __shared__ alignas(16) int8_t w_sh[64][72];
-    __shared__ float x_d[2][64];
-    __shared__ float w_d[2][64];
+    __shared__ alignas(16) float x_d[2][64];
+    __shared__ alignas(16) float w_d[2][64];
 
     const int tid    = threadIdx.x;
     const int wid    = tid >> 5;
@@ -4440,15 +4444,13 @@ __global__ void k_gemm_wmma_q32(
                 w_d[s_load][r_load] = fp16_to_fp32(wb.d);
             } else {
                 const block_q4_0 & wb = ((const block_q4_0 *)W_raw)[(size_t)gn * n_blk + ib + s_load];
-                int8_t lo_b[16], hi_b[16];
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t b = wb.qs[j];
-                    lo_b[j] = (int8_t)((b & 0x0Fu) - 8);
-                    hi_b[j] = (int8_t)((b >> 4)    - 8);
-                }
-                __builtin_memcpy(&w_sh[r_load][s_load * 32 +  0], lo_b, 16);
-                __builtin_memcpy(&w_sh[r_load][s_load * 32 + 16], hi_b, 16);
+                const uint4 q = load_u128_fast(wb.qs);
+                const uint4 lo = make_uint4(swar_q4_0_half(q.x, 0), swar_q4_0_half(q.y, 0),
+                                            swar_q4_0_half(q.z, 0), swar_q4_0_half(q.w, 0));
+                const uint4 hi = make_uint4(swar_q4_0_half(q.x, 4), swar_q4_0_half(q.y, 4),
+                                            swar_q4_0_half(q.z, 4), swar_q4_0_half(q.w, 4));
+                __builtin_memcpy(&w_sh[r_load][s_load * 32 +  0], &lo, 16);
+                __builtin_memcpy(&w_sh[r_load][s_load * 32 + 16], &hi, 16);
                 w_d[s_load][r_load] = fp16_to_fp32(wb.d);
             }
         } else {
@@ -4485,10 +4487,16 @@ __global__ void k_gemm_wmma_q32(
                     idot = wmma_i32_16x16x16_iu8<true, true>(a0[mi], b0[ni], idot);
                     idot = wmma_i32_16x16x16_iu8<true, true>(a1[mi], b1[ni], idot);
                     const int mb = wm * 32 + mi * 16 + lane_h * 8;
-                    #pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        acc[mi][ni][l] += (float)idot[l] * (wd * x_d[sb][mb + l]);
-                    }
+                    const float4 xd0 = *(const float4 *)&x_d[sb][mb + 0];
+                    const float4 xd1 = *(const float4 *)&x_d[sb][mb + 4];
+                    acc[mi][ni][0] += (float)idot[0] * (wd * xd0.x);
+                    acc[mi][ni][1] += (float)idot[1] * (wd * xd0.y);
+                    acc[mi][ni][2] += (float)idot[2] * (wd * xd0.z);
+                    acc[mi][ni][3] += (float)idot[3] * (wd * xd0.w);
+                    acc[mi][ni][4] += (float)idot[4] * (wd * xd1.x);
+                    acc[mi][ni][5] += (float)idot[5] * (wd * xd1.y);
+                    acc[mi][ni][6] += (float)idot[6] * (wd * xd1.z);
+                    acc[mi][ni][7] += (float)idot[7] * (wd * xd1.w);
                 }
             }
         }
@@ -5307,18 +5315,211 @@ __global__ __launch_bounds__(256) void k_gemm_wmma_q6_K_fp8x(
     }
 }
 
+__device__ __forceinline__ uint32_t q4_0_4_to_fp8(uint32_t w, int shift, float d, float bias) {
+    const uint32_t m = w >> shift;
+    const float f0 = __fmaf_rn((float)( m        & 0xFu), d, bias);
+    const float f1 = __fmaf_rn((float)((m >>  8) & 0xFu), d, bias);
+    const float f2 = __fmaf_rn((float)((m >> 16) & 0xFu), d, bias);
+    const float f3 = __fmaf_rn((float)((m >> 24) & 0xFu), d, bias);
+    uint32_t u = 0;
+    u = cvt_pk_fp8_f32(f0, f1, u, false);
+    u = cvt_pk_fp8_f32(f2, f3, u, true);
+    return u;
+}
+
+__device__ __forceinline__ uint32_t q8_0_4_to_fp8(uint32_t w, float d) {
+    const float f0 = (float)(int8_t)( w        & 0xFFu) * d;
+    const float f1 = (float)(int8_t)((w >>  8) & 0xFFu) * d;
+    const float f2 = (float)(int8_t)((w >> 16) & 0xFFu) * d;
+    const float f3 = (float)(int8_t)((w >> 24) & 0xFFu) * d;
+    uint32_t u = 0;
+    u = cvt_pk_fp8_f32(f0, f1, u, false);
+    u = cvt_pk_fp8_f32(f2, f3, u, true);
+    return u;
+}
+
+template <bool IS_Q8_0>
+__global__ __launch_bounds__(256) void k_gemm_wmma_q32_fp8x(
+    const void * __restrict__ W_raw,
+    const float * __restrict__ W_ps,
+    const uint8_t * __restrict__ X_fp8,
+    const float * __restrict__ X_sc,
+    float * __restrict__ Y,
+    int32_t M,
+    int32_t N,
+    int32_t K) {
+    __shared__ alignas(16) uint8_t x_sh[2][128][72];
+    __shared__ alignas(16) uint8_t w_sh[2][128][72];
+
+    const int tid    = threadIdx.x;
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int lane_i = lane & 15;
+    const int lane_h = lane >> 4;
+    const int wm     = wid >> 2;
+    const int wn     = wid & 3;
+
+    const int n0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 128;
+    if (n0 >= N || m0 >= M) return;
+
+    floatx8_t acc[4][2];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int n_blk = K >> 5;
+    const int r_ld  = tid >> 1;
+    const int s_ld  = tid & 1;
+    const int gm    = m0 + r_ld;
+    const int gn    = n0 + r_ld;
+    const uint8_t * x_row = (gm < M) ? (X_fp8 + (size_t)gm * K + s_ld * 32) : nullptr;
+    const void * w_row = nullptr;
+    if (gn < N) {
+        if constexpr (IS_Q8_0) w_row = ((const block_q8_0 *)W_raw) + (size_t)gn * n_blk;
+        else                   w_row = ((const block_q4_0 *)W_raw) + (size_t)gn * n_blk;
+    }
+    const float w_ps = (gn < N && W_ps) ? W_ps[gn] : 64.0f;
+
+    struct XL { uint4 a, b; };
+    struct WL { uint4 q0, q1; uint16_t d; };
+    auto load_g = [&](int ib, XL & xl, WL & wl) __attribute__((always_inline)) {
+        const bool ok = (ib + s_ld < n_blk);
+        if (x_row && ok) {
+            const uint8_t * xp = x_row + (size_t)ib * 32;
+            xl.a = *(const uint4 *)(xp +  0);
+            xl.b = *(const uint4 *)(xp + 16);
+        } else {
+            xl.a = make_uint4(0, 0, 0, 0);
+            xl.b = make_uint4(0, 0, 0, 0);
+        }
+        if (w_row && ok) {
+            if constexpr (IS_Q8_0) {
+                const block_q8_0 & wb = ((const block_q8_0 *)w_row)[ib + s_ld];
+                wl.q0 = load_u128_fast(wb.qs +  0);
+                wl.q1 = load_u128_fast(wb.qs + 16);
+                wl.d  = wb.d;
+            } else {
+                const block_q4_0 & wb = ((const block_q4_0 *)w_row)[ib + s_ld];
+                wl.q0 = load_u128_fast(wb.qs);
+                wl.q1 = make_uint4(0, 0, 0, 0);
+                wl.d  = wb.d;
+            }
+        } else {
+            wl.q0 = make_uint4(0, 0, 0, 0);
+            wl.q1 = make_uint4(0, 0, 0, 0);
+            wl.d  = 0;
+        }
+    };
+    auto store_s = [&](int buf, const XL & xl, const WL & wl) __attribute__((always_inline)) {
+        __builtin_memcpy(&x_sh[buf][r_ld][s_ld * 32 +  0], &xl.a, 16);
+        __builtin_memcpy(&x_sh[buf][r_ld][s_ld * 32 + 16], &xl.b, 16);
+        const float d = fp16_to_fp32(wl.d) * w_ps;
+        uint4 w0, w1;
+        if constexpr (IS_Q8_0) {
+            w0.x = q8_0_4_to_fp8(wl.q0.x, d); w0.y = q8_0_4_to_fp8(wl.q0.y, d);
+            w0.z = q8_0_4_to_fp8(wl.q0.z, d); w0.w = q8_0_4_to_fp8(wl.q0.w, d);
+            w1.x = q8_0_4_to_fp8(wl.q1.x, d); w1.y = q8_0_4_to_fp8(wl.q1.y, d);
+            w1.z = q8_0_4_to_fp8(wl.q1.z, d); w1.w = q8_0_4_to_fp8(wl.q1.w, d);
+        } else {
+            const float bias = -8.0f * d;
+            w0.x = q4_0_4_to_fp8(wl.q0.x, 0, d, bias); w0.y = q4_0_4_to_fp8(wl.q0.y, 0, d, bias);
+            w0.z = q4_0_4_to_fp8(wl.q0.z, 0, d, bias); w0.w = q4_0_4_to_fp8(wl.q0.w, 0, d, bias);
+            w1.x = q4_0_4_to_fp8(wl.q0.x, 4, d, bias); w1.y = q4_0_4_to_fp8(wl.q0.y, 4, d, bias);
+            w1.z = q4_0_4_to_fp8(wl.q0.z, 4, d, bias); w1.w = q4_0_4_to_fp8(wl.q0.w, 4, d, bias);
+        }
+        __builtin_memcpy(&w_sh[buf][r_ld][s_ld * 32 +  0], &w0, 16);
+        __builtin_memcpy(&w_sh[buf][r_ld][s_ld * 32 + 16], &w1, 16);
+    };
+    auto run_wmma = [&](int buf) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const int k_off = kh * 16 + lane_h * 8;
+            int32x2_t a_f[4], b_f[2];
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) a_f[mi] = load_fp8x8_lds(&x_sh[buf][wm * 64 + mi * 16 + lane_i][k_off]);
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) b_f[ni] = load_fp8x8_lds(&w_sh[buf][wn * 32 + ni * 16 + lane_i][k_off]);
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi)
+                #pragma unroll
+                for (int ni = 0; ni < 2; ++ni)
+                    acc[mi][ni] = wmma_f32_16x16x16_fp8(a_f[mi], b_f[ni], acc[mi][ni]);
+        }
+    };
+
+    XL xl; WL wl;
+    load_g(0, xl, wl);
+    store_s(0, xl, wl);
+    __syncthreads();
+
+    for (int ib = 0; ib < n_blk; ib += 4) {
+        {
+            XL nxl; WL nwl;
+            if (ib + 2 < n_blk) load_g(ib + 2, nxl, nwl);
+            run_wmma(0);
+            if (ib + 2 < n_blk) {
+                store_s(1, nxl, nwl);
+                __syncthreads();
+            }
+        }
+        if (ib + 2 < n_blk) {
+            XL nxl; WL nwl;
+            if (ib + 4 < n_blk) load_g(ib + 4, nxl, nwl);
+            run_wmma(1);
+            if (ib + 4 < n_blk) {
+                store_s(0, nxl, nwl);
+                __syncthreads();
+            }
+        }
+    }
+
+    float inv_w[2];
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const int col_n = n0 + wn * 32 + ni * 16 + lane_i;
+        inv_w[ni] = (col_n < N) ? (W_ps ? (1.0f / W_ps[col_n]) : (1.0f / 64.0f)) : 0.0f;
+    }
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int mb = m0 + wm * 64 + mi * 16 + lane_h * 8;
+        float xsc[8];
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) xsc[l] = (mb + l < M) ? X_sc[mb + l] : 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int col_n = n0 + wn * 32 + ni * 16 + lane_i;
+            if (col_n >= N) continue;
+            const float iw = inv_w[ni];
+            #pragma unroll
+            for (int l = 0; l < 8; ++l)
+                if (mb + l < M) Y[(size_t)(mb + l) * N + col_n] = acc[mi][ni][l] * (xsc[l] * iw);
+        }
+    }
+}
+
 bool launch_gemm_wmma_fp8x_fast(
     hipStream_t stream, GGMLType wtype, const void * W, const float * W_ps,
     const uint8_t * X_fp8, const float * X_sc, float * Y, int32_t M, int32_t N, int32_t K) {
-    if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return false;
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return false;
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
     const dim3 block(256);
     switch (wtype) {
         case GGMLType::Q4_K:
+            if ((K & 255) != 0) return false;
             k_gemm_wmma_q4_K_fp8x<<<grid, block, 0, stream>>>((const block_q4_K *)W, W_ps, X_fp8, X_sc, Y, M, N, K);
             return true;
         case GGMLType::Q6_K:
+            if ((K & 255) != 0) return false;
             k_gemm_wmma_q6_K_fp8x<<<grid, block, 0, stream>>>((const block_q6_K *)W, W_ps, X_fp8, X_sc, Y, M, N, K);
+            return true;
+        case GGMLType::Q4_0:
+            k_gemm_wmma_q32_fp8x<false><<<grid, block, 0, stream>>>(W, W_ps, X_fp8, X_sc, Y, M, N, K);
+            return true;
+        case GGMLType::Q8_0:
+            k_gemm_wmma_q32_fp8x<true><<<grid, block, 0, stream>>>(W, W_ps, X_fp8, X_sc, Y, M, N, K);
             return true;
         default:
             return false;
