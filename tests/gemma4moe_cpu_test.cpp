@@ -1107,6 +1107,8 @@ void test_expert_residency() {
     REQUIRE(wanted.size() == 10 && std::ranges::is_sorted(wanted, std::greater{}, [&](int e) { return r.use(e); }));
     const int slot = r.coldest(1).front(), gone = r.holder(slot);
     if (r.record(gone) < 0) r.store(gone, r.copies({slot}, 1).front().record);
+    REQUIRE(ExpertResidency::spares_for(3000, 2000, 1010) == 64 && ExpertResidency::spares_for(3000, 2000, 1128) == 128);
+    REQUIRE(ExpertResidency::spares_for(3000, 2000, 3000) == ExpertResidency::kMostSpares);
     r.vacate(slot);
     REQUIRE(r.slot(gone) < 0 && r.record(gone) >= 0 && r.holder(slot) < 0);
     std::cout << "cache: experts always have a place, only offered slots move, misses fall\n";

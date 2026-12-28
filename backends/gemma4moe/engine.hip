@@ -488,7 +488,7 @@ void EngineImpl::load() {
     place_ = static_place;
     hybrid_ = !place_.all_resident();
     if (hybrid_ && opt_.expert_cache && policy == PlacementPolicy::Layer && mp.resident >= std::size_t(4 * kPromptSlots)) {
-        cached_ = cache_.allocate(c.n_layer, c.n_expert, int(mp.resident), c.expert_bytes());
+        cached_ = cache_.allocate(c.n_layer, c.n_expert, int(mp.resident), c.expert_bytes(), int(std::min(opt_.host_records, mp.total)));
         if (!cached_)
             std::fprintf(stderr, "[mofu] gemma4-26b-a4b: Windows gives no pinned RAM for %zu experts, they run on the CPU\n", mp.total - mp.resident);
         else hybrid_ = false, place_.first_cold_layer = c.n_layer;

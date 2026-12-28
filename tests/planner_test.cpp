@@ -209,6 +209,17 @@ void test_other_programs() {
         REQUIRE(again >= planned && again <= planned + 64 * MiB);
     }
     REQUIRE(some.expert_host_bytes > (some.total_experts - some.resident_experts) * (3 * MiB));
+    // Copies in RAM are up to three times what is missing in VRAM, as long as a quarter of the RAM stays free, but never too few.
+    const auto host_bytes = [&](Bytes available) {
+        auto g = h;
+        g.gpus[0].vram_others = 5 * GiB, g.total_ram = 32 * GiB, g.available_ram = available;
+        const auto p = make_plan(g, nullptr, a4b_release(), u);
+        REQUIRE(p.runnable && std::get<GemmaMoePlan>(p.backend).cache);
+        return std::get<GemmaMoePlan>(p.backend).expert_host_bytes;
+    };
+    const Bytes every = some.total_experts * 3345408;
+    REQUIRE(host_bytes(24 * GiB) <= every && host_bytes(24 * GiB) > 11 * GiB && host_bytes(18 * GiB) < 10 * GiB && host_bytes(18 * GiB) > 9 * GiB);
+    REQUIRE(host_bytes(14 * GiB) <= 6 * GiB && host_bytes(12 * GiB) > 4 * GiB && host_bytes(12 * GiB) == host_bytes(11 * GiB));
 
     // Too little RAM to pin: the cold experts run on the CPU.
     auto small = h;
@@ -566,7 +577,7 @@ int main() try {
                   << ", host " << moe.expert_host_bytes / MiB << " MiB, budget "
                   << p.budget.gpu_available[0] / MiB << " MiB\n";
         REQUIRE(p.runnable && p.budget.gpu_available[0] == (15500 - 1024 - 256) * MiB);
-        REQUIRE(moe.expert_host_bytes <= (256 + 409) * MiB);
+        REQUIRE(moe.expert_host_bytes <= (3 * 256 + 409) * MiB);
         REQUIRE(std::any_of(p.rationale.begin(), p.rationale.end(), [](const auto& s) {
             return s.find("live DXGI") != std::string::npos && s.find("1024 MiB") != std::string::npos;
         }));

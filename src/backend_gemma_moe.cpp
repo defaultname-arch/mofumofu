@@ -282,6 +282,7 @@ public:
             o.vram_budget = plan_->vram_budget;
             o.max_resident = plan_->resident_experts;
             o.expert_cache = plan_->cache || !plan_->hybrid;
+            if (plan_->cache) o.host_records = std::size_t(plan_->expert_host_bytes / g4moe::default_a4b_config().expert_bytes());
         }
         if (o.draft_path.empty()) {
             if (const char* d = std::getenv("MOFU_G4MOE_DRAFT"); d && *d) o.draft_path = d;

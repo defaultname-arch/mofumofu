@@ -3,8 +3,8 @@
 //
 // An expert is in a slot (VRAM), in a record (pinned RAM), or in both. A token that needs one without a slot takes the slot of
 // an expert that was used little: the GPU does that alone, so such a slot can only be offered if its expert has a record. The
-// records beyond those of the experts outside VRAM are for that. Their number is small, so RAM holds little more than what
-// is missing in VRAM.
+// records beyond those of the experts outside VRAM are for that. With few of them, RAM holds little more than what is missing
+// in VRAM, but experts that leave have to be copied over PCIe first. The more there are, the fewer such copies.
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -15,9 +15,17 @@ class ExpertResidency {
 public:
     static constexpr int kNone = -1;
     static constexpr int kMemory = 64; // Tokens. Longer, and it follows a new topic too slowly.
-    static constexpr int kMostSpares = 64; // Slots on offer in one step. Less save RAM, but have to be enough for its misses.
-    // Records an engine should have: the experts without a slot, and copies of those that leave next.
-    static constexpr int records_for(int experts, int slots, int spares = kMostSpares) { return std::min(experts, experts - slots + 2 * spares); }
+    static constexpr int kSpares = 64;      // Slots on offer in one step. They should be enough for its misses.
+    static constexpr int kMostSpares = 192; // With more records than necessary.
+    // Records an engine needs: the experts without a slot, and copies of those that leave next.
+    static constexpr int records_for(int experts, int slots, int spares = kSpares) { return std::min(experts, experts - slots + 2 * spares); }
+    // More than this is of little use: when few experts are missing, few move.
+    static constexpr int most_records_for(int experts, int slots, int spares = kSpares) {
+        return std::min(experts, 3 * (experts - slots) + 2 * spares);
+    }
+    static constexpr int spares_for(int experts, int slots, int records, int least = kSpares) {
+        return std::clamp(records - (experts - slots), least, 3 * least);
+    }
     struct Copy {
         int expert, slot, record;
     };

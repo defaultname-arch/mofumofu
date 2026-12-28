@@ -193,6 +193,7 @@ struct Inkling2Plan {
     Bytes host_expert_bytes{};      // Experts of every layer that is not pinned. They stay in RAM.
     Bytes staging_bytes{};          // Pinned, in two buffers.
     bool gpu_cache{};               // Experts outside VRAM are in pinned RAM and move in when used, instead of running on the CPU.
+    unsigned nvfp4_records{}, q8_records{}; // Experts of each size in that RAM. Some are also in VRAM, to move out without a copy.
 };
 
 // The planner prices Muse FITQ targets and drafters. The GPU engine has no FITQ kernels for Muse yet and refuses them.

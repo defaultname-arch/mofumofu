@@ -70,11 +70,12 @@ public:
     ExpertCache& operator=(const ExpertCache&) = delete;
     ~ExpertCache() { release(); }
 
-    // Takes the pinned RAM first: false if Windows does not give it. bytes: of a record, a multiple of 256.
-    bool allocate(int layers, int per_layer, int slots, std::size_t bytes, int spares = kCacheSpares) {
+    // Takes the pinned RAM first: false if Windows does not give what is necessary. bytes: of a record, a multiple of 256.
+    // records: as many as the RAM is good for. More than every expert are of no use, and fewer than necessary are not possible.
+    bool allocate(int layers, int per_layer, int slots, std::size_t bytes, int records = 0, int spares = ExpertResidency::kSpares) {
         release();
-        const int records = ExpertResidency::records_for(layers * per_layer, slots, spares);
-        most_ = spares;
+        const int all = layers * per_layer, least = ExpertResidency::records_for(all, slots, spares);
+        records = std::clamp(records, least, all);
         per_layer_ = per_layer;
         bytes_ = bytes;
         for (int have = 0; have < records; have += kChunk) {
@@ -83,12 +84,17 @@ public:
                 hipHostGetDevicePointer(&device, host, 0) != hipSuccess) {
                 (void)hipGetLastError();
                 if (host) (void)hipHostFree(host);
+                if (have >= least) {
+                    records = have;
+                    break;
+                }
                 release();
                 return false;
             }
             chunks_.emplace_back(static_cast<std::uint8_t*>(host), reinterpret_cast<std::uint64_t>(device));
         }
-        residency = ExpertResidency(layers * per_layer, slots, records);
+        most_ = ExpertResidency::spares_for(all, slots, records, spares);
+        residency = ExpertResidency(all, slots, records);
         return true;
     }
     // Once every expert has its first place in `residency`. Copies go through a stream of their own.
@@ -222,7 +228,7 @@ private:
         if (!copying_.empty()) check(hipEventRecord(copied_, copies_));
     }
 
-    int per_layer_ = 1, most_ = kCacheSpares;
+    int per_layer_ = 1, most_ = ExpertResidency::kSpares;
     std::size_t bytes_ = 0;
     std::vector<std::pair<std::uint8_t*, std::uint64_t>> chunks_; // Host and device address.
     std::vector<std::uint8_t*> slots_;

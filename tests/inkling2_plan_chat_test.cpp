@@ -108,8 +108,11 @@ void check_plan(const PlacementPlan& p, const UserRequest& u, bool q8) {
         REQUIRE(r.nvfp4_slots <= waiting);
     }
     REQUIRE(next == 24 && b.host_weights == k.host_expert_bytes + 492106752);
-    // With the cache, RAM holds the experts outside VRAM and copies of up to 48 of each size.
-    if (k.gpu_cache) REQUIRE(k.host_expert_bytes <= loose - k.ranks[0].cache_bytes + 48 * (4478976ull + 8460288) && b.host_pinned > k.host_expert_bytes);
+    // With the cache, RAM holds the experts outside VRAM and copies of some or all others that can move.
+    if (k.gpu_cache) {
+        REQUIRE(k.host_expert_bytes >= loose - k.ranks[0].cache_bytes && k.host_expert_bytes <= loose && b.host_pinned > k.host_expert_bytes);
+        REQUIRE(k.host_expert_bytes == k.nvfp4_records * small_expert + k.q8_records * large_expert);
+    }
     else REQUIRE(k.host_expert_bytes == loose);
 }
 

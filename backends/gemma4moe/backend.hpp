@@ -29,6 +29,7 @@ struct Options {
     unsigned context = 4096, batch = 1024, threads = 12;
     Bytes vram_budget = 0;           // net bytes for this engine; 0 = HIP free VRAM minus kDefaultReserve
     std::size_t max_resident = SIZE_MAX; // cap on VRAM experts (simulated small cards, tests)
+    std::size_t host_records = 0;    // copies of experts the pinned RAM has room for, at least those outside VRAM and a few more
     std::string expert_ranking;      // optional ranking file (loader.hpp read_expert_ranking)
     std::string draft_path;          // optional gemma4-assistant MTP GGUF (26B A4B, hidden_out=2816)
     bool graph = true;               // HIP graph replay for single-token decode (whole model, or the GPU prefix)

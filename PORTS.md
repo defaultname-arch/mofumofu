@@ -1,4 +1,4 @@
-# Native Integration Record · 0.3.4
+# Native Integration Record · 0.3.5
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
@@ -191,13 +191,18 @@ A second turn behind 4,070 reused tokens began after 128 ms with Qwen4 (71 new t
 
 Every layer runs on the GPU. Experts without a slot in VRAM are in pinned RAM, and a decode step never waits for the CPU:
 
-1. Between steps the host offers up to 64 slots (24 of each size for Inkling) with little-used experts that also have a copy in RAM.
+1. Between steps the host offers 128 to 192 slots (48 to 72 of each size for Inkling) with little-used experts that also have a copy in RAM.
 2. The router looks its experts up in a table on the GPU. One that is only in RAM gets the next slot on offer.
 3. The kernels that compute with an expert copy their part of it into the slot first. If no slot is left they read it from RAM.
 4. After the step the host reads which slots were taken and copies the experts that leave next to RAM, on a second stream.
 
 Uses are counted with a memory of 64 tokens. Prompts bring the missing experts over in groups and then keep the ones they used
-most. RAM holds the experts without a slot and 128 more (48 of each size for Inkling). The kernels compute the same as with
+most. RAM holds the experts without a slot and at least 128 more (48 of each size for Inkling). While a quarter of the RAM and at
+least 8 GiB stay free, it holds up to three times what is missing: an expert with a copy leaves VRAM without a transfer, and more
+slots are on offer. A slow PCIe link needs that most: RX 9060 XT on PCIe 4.0 x4 with 2385 of 3840 experts in VRAM, MTP 67 -> 104
+tokens/s, without draft 74 -> 81. Before, drafts were slower than no drafts there. With slower links simulated on an RX 9070 XT
+(every fetch read 1, 2, 4 or 8 times), three drafts stay the best length or within 1% of it on average, so the length does not
+depend on the link: 273 / 244 / 197 / 148 tokens/s with drafts, 189 / 174 / 152 / 123 without. The kernels compute the same as with
 every expert in VRAM. If Windows does not give the pinned RAM, those experts run on the CPU as before.
 `MOFU_G4MOE_CACHE=0` turns the cache off for Gemma, `MOFU_G4MOE_STATS=1` and `MOFU_INKLING_STATS=1` print hit rates.
 Code: `rdna4/runtime/expert_cache.hpp` and `expert_residency.hpp`. Tests: `gemma4moe_cpu`, `planner`, `inkling2_plan_chat`.

@@ -200,6 +200,12 @@ void add_gpu(PlacementBudget& b, const GpuInfo& gpu, const UserRequest& u, Bytes
     b.gpu_scratch.push_back(0);
 }
 
+// RAM for more copies of experts than an engine needs. A quarter of all RAM, and at least 8 GiB, stay free for other programs.
+Bytes ram_for_copies(const HardwareProfile& h, const UserRequest& u) {
+    const auto available = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+    return remaining(std::min(available, u.host_limit.value_or(available)), std::max(8 * GiB, h.total_ram / 4));
+}
+
 std::filesystem::path expert_profile(const WeightIndex& w) {
     if (w.files.empty()) return {};
     auto root = std::filesystem::absolute(w.files.front()).parent_path();
@@ -273,8 +279,12 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
     const auto available = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
     const auto host_room = remaining(std::min(available, u.host_limit.value_or(available)), b.host_reserve);
     if (p.hybrid) {
-        const auto records = Bytes(runtime::ExpertResidency::records_for(int(mem.total), int(mem.resident))) * cfg.expert_bytes();
-        p.cache = records + b.host_pinned <= std::min(host_room, remaining(shared, 1536 * MiB));
+        auto records = Bytes(runtime::ExpertResidency::records_for(int(mem.total), int(mem.resident))) * cfg.expert_bytes();
+        const auto mappable = remaining(shared, 1536 * MiB);
+        p.cache = records + b.host_pinned <= std::min(host_room, mappable);
+        const auto room = remaining(std::min(ram_for_copies(h, u), mappable), b.host_pinned) / cfg.expert_bytes();
+        const auto most = runtime::ExpertResidency::most_records_for(int(mem.total), int(mem.resident));
+        records = std::max(records, std::min<Bytes>(room, most) * cfg.expert_bytes());
         if (p.cache) p.expert_host_bytes = mem.experts_host = b.host_weights = records, b.host_pinned += records;
     }
     out.shortfall = mem.fits ? 0 : remaining(mem.dense + mem.kv + mem.scratch + Bytes(cfg.n_layer) * cfg.expert_bytes(),
@@ -1331,10 +1341,12 @@ void plan_inkling2(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
                                    (cells >= 1024 ? "--ctx " + std::to_string(cells / 1024 * 1024) + " would fit." : std::string("No context fits.")));
     }
 
+    b.host_reserve = 12 * GiB;
     // One GPU gets the experts outside VRAM from pinned RAM, if there is enough and each size has some slots.
     if (!dual && p.ranks[0].cached_layers && (p.ranks[0].pinned_layers | p.ranks[0].cached_layers) == (1u << cfg.layers) - 1) {
         const auto& r = p.ranks[0];
-        Bytes records = 0;
+        Bytes records = 0, more = 0;
+        int most[2] = {}, least[2] = {};
         bool slots = true;
         for (const bool nvfp4 : {true, false}) {
             int experts = 0;
@@ -1343,19 +1355,30 @@ void plan_inkling2(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
             if (!experts) continue;
             const int held = int(nvfp4 ? r.nvfp4_slots : r.q8_slots);
             slots &= held >= 64;
-            records += Bytes(runtime::ExpertResidency::records_for(experts, held, 24)) * (nvfp4 ? n.per_expert : n.max_expert);
+            const auto bytes = nvfp4 ? n.per_expert : n.max_expert;
+            most[!nvfp4] = runtime::ExpertResidency::most_records_for(experts, held, 24), least[!nvfp4] = runtime::ExpertResidency::records_for(experts, held, 24);
+            records += Bytes(least[!nvfp4]) * bytes;
+            more += Bytes(most[!nvfp4] - least[!nvfp4]) * bytes;
         }
         const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
         const auto shared = devices[0]->wddm_shared_known && h.total_ram
                                 ? Bytes(double(remaining(devices[0]->wddm_shared_budget, devices[0]->wddm_shared_usage)) * double(ram) / double(h.total_ram))
                                 : default_mappable(ram);
         const auto free = std::min(h.available_ram, u.host_limit.value_or(h.available_ram));
-        p.gpu_cache = slots && records + staging <= std::min(remaining(shared, 1536 * MiB), remaining(free, 4 * GiB + sizes.embedding));
-        if (p.gpu_cache) p.host_expert_bytes = records;
+        const auto mappable = remaining(shared, 1536 * MiB);
+        p.gpu_cache = slots && records + staging <= std::min(mappable, remaining(free, 4 * GiB + sizes.embedding));
+        if (p.gpu_cache) {
+            // The same share of what is missing for both sizes.
+            const auto room = std::min(remaining(mappable, staging),
+                                       remaining(std::min(ram_for_copies(h, u), remaining(free, b.host_reserve)), staging + sizes.embedding));
+            const double share = more ? std::min(1.0, double(remaining(room, records)) / double(more)) : 0;
+            p.nvfp4_records = unsigned(least[0] + int(share * (most[0] - least[0])));
+            p.q8_records = unsigned(least[1] + int(share * (most[1] - least[1])));
+            p.host_expert_bytes = p.nvfp4_records * n.per_expert + p.q8_records * n.max_expert;
+        }
     }
 
     // The model file stays mapped. RAM has to hold the pages in use: the embedding and every expert that is not in VRAM.
-    b.host_reserve = 12 * GiB;
     b.host_weights = sizes.embedding + p.host_expert_bytes;
     b.host_pinned = staging + (p.gpu_cache ? p.host_expert_bytes : 0);
     b.host_mapped = w.bytes;

@@ -338,7 +338,7 @@ private:
         for (int e = 0; e < kExperts; ++e) l.host_refs[e] = {up + e * l.up_bytes(), down + e * l.down_bytes()};
     }
 
-    static constexpr int kSpares = 24; // Slots of each size on offer in one token.
+    static constexpr int kSpares = 24; // Slots of each size on offer in one token, and up to three times as many with enough RAM.
     static constexpr int kLeastSlots = 64;
     bool allocate_cache(Rank& r) {
         for (int kind = 0; kind < 2; ++kind) {
@@ -347,7 +347,8 @@ private:
                 if (auto& l = r.layers[i]; !l.resident && l.nvfp4 == (kind == 0)) l.cache_layer = layers++;
             const int slots = int(r.expert_slots[kind].size());
             if (!layers) continue;
-            if (slots < kLeastSlots || !r.cache[kind].allocate(layers, kExperts, slots, slot_bytes(kind == 0), kSpares)) {
+            const int records = int(kind == 0 ? options_.plan.nvfp4_records : options_.plan.q8_records);
+            if (slots < kLeastSlots || !r.cache[kind].allocate(layers, kExperts, slots, slot_bytes(kind == 0), records, kSpares)) {
                 for (auto& cache : r.cache) cache.release();
                 std::fprintf(stderr, "[inkling2] no pinned RAM for the experts outside VRAM, they run on the CPU\n");
                 return false;
